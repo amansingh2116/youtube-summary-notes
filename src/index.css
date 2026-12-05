@@ -1,0 +1,73 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,900;1,900&family=JetBrains+Mono:wght@400;500&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Playfair Display", serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  
+  --color-bg: #0B0E14;
+  --color-panel: #161B22;
+  --color-border: #30363D;
+  --color-accent: #58A6FF;
+  --color-text-main: #C9D1D9;
+  --color-text-dim: #8B949E;
+  --color-success: #238636;
+}
+
+/* Custom markdown styling for the blog draft */
+.markdown-body {
+  @apply text-text-main leading-relaxed;
+}
+
+.markdown-body h1 {
+  @apply text-4xl font-serif italic mb-8 mt-4 border-b border-border pb-4 text-white;
+}
+
+.markdown-body h2 {
+  @apply text-2xl font-serif italic mb-6 mt-10 text-accent;
+}
+
+.markdown-body h3 {
+  @apply text-lg font-bold mb-4 mt-8 uppercase tracking-widest font-mono text-white;
+}
+
+.markdown-body p {
+  @apply mb-6 text-base;
+}
+
+.markdown-body ul, .markdown-body ol {
+  @apply mb-6 ml-6 list-disc;
+}
+
+.markdown-body li {
+  @apply mb-2;
+}
+
+.markdown-body blockquote {
+  @apply border-l-4 border-accent pl-6 italic my-8 text-xl opacity-80 font-serif bg-white/5 py-4 pr-4;
+}
+
+/* Scrollbar styling */
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+}
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--color-border);
+  border-radius: 10px;
+}
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--color-text-dim);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+

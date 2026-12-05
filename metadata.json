@@ -1,0 +1,6 @@
+{
+  "name": "ChronicleAI: Playlist to Blog Engine",
+  "description": "An AI-powered research assistant that transforms YouTube playlists into structured, continuously updated long-form articles by synthesis of transcripts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
