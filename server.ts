@@ -367,6 +367,14 @@ async function fetchWatchPagePlayer(videoId: string): Promise<any | null> {
   }
 }
 
+function parseDurationTextToSeconds(text: string): number {
+  const parts = text.trim().split(":").map((p) => parseInt(p, 10));
+  if (parts.some((n) => Number.isNaN(n) || n < 0)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
 async function scrapePlaylistFallback(playlistId: string) {
   const resp = await fetch(`https://www.youtube.com/playlist?list=${playlistId}&hl=en`, {
     headers: {
@@ -390,32 +398,101 @@ async function scrapePlaylistFallback(playlistId: string) {
     initialData?.header?.playlistHeaderRenderer?.title?.simpleText ||
     "YouTube Playlist";
 
+  const playlistOwner =
+    initialData?.header?.playlistHeaderRenderer?.ownerText?.runs?.map((r: any) => r.text).join("").trim() ||
+    "";
+
   const tabs = initialData?.contents?.twoColumnBrowseResultsRenderer?.tabs || [];
-  const listContents =
-    tabs[0]?.tabRenderer?.content?.sectionListRenderer?.contents?.[0]?.itemSectionRenderer?.contents?.[0]?.playlistVideoListRenderer?.contents || [];
+  const sectionContents = tabs[0]?.tabRenderer?.content?.sectionListRenderer?.contents || [];
+
+  const candidateEntries: any[] = [];
+  for (const section of sectionContents) {
+    const items = section?.itemSectionRenderer?.contents || [];
+    for (const item of items) {
+      if (item?.playlistVideoListRenderer?.contents) {
+        candidateEntries.push(...item.playlistVideoListRenderer.contents);
+      } else {
+        candidateEntries.push(item);
+      }
+    }
+  }
 
   const videos: any[] = [];
-  for (const entry of listContents) {
-    const renderer = entry.playlistVideoRenderer;
-    if (!renderer || !renderer.videoId) continue;
-    const title = renderer.title?.runs?.map((r: any) => r.text).join("") || renderer.title?.simpleText || "Untitled Video";
-    const channelTitle = renderer.shortBylineText?.runs?.[0]?.text || "Unknown Channel";
-    const thumbnails = renderer.thumbnail?.thumbnails || [];
-    const thumbnail = thumbnails[thumbnails.length - 1]?.url || "";
-    const duration = renderer.lengthText?.simpleText || "";
-    const durationSeconds = parseInt(renderer.lengthSeconds || "0", 10);
+  const seenIds = new Set<string>();
 
-    videos.push({
-      videoId: renderer.videoId,
-      title,
-      description: "",
-      channelTitle,
-      thumbnail,
-      duration,
-      durationSeconds,
-      hasCaptions: undefined,
-      chapters: [],
-    });
+  for (const entry of candidateEntries) {
+    if (entry?.playlistVideoRenderer) {
+      const renderer = entry.playlistVideoRenderer;
+      if (!renderer.videoId || seenIds.has(renderer.videoId)) continue;
+      seenIds.add(renderer.videoId);
+
+      const title = renderer.title?.runs?.map((r: any) => r.text).join("") || renderer.title?.simpleText || "Untitled Video";
+      const channelTitle = renderer.shortBylineText?.runs?.[0]?.text || playlistOwner || "Unknown Channel";
+      const thumbnails = renderer.thumbnail?.thumbnails || [];
+      const thumbnail = thumbnails[thumbnails.length - 1]?.url || "";
+      const duration = renderer.lengthText?.simpleText || "";
+      const durationSeconds = parseInt(renderer.lengthSeconds || "0", 10) || parseDurationTextToSeconds(duration);
+
+      videos.push({
+        videoId: renderer.videoId,
+        title,
+        description: "",
+        channelTitle,
+        thumbnail,
+        duration,
+        durationSeconds,
+        hasCaptions: undefined,
+        chapters: [],
+      });
+    } else if (entry?.lockupViewModel) {
+      const lockup = entry.lockupViewModel;
+      const videoId = lockup.contentId;
+      if (
+        !videoId ||
+        !YOUTUBE_VIDEO_ID_RE.test(videoId) ||
+        (lockup.contentType && lockup.contentType !== "LOCKUP_CONTENT_TYPE_VIDEO") ||
+        seenIds.has(videoId)
+      ) {
+        continue;
+      }
+      seenIds.add(videoId);
+
+      const lm = lockup.metadata?.lockupMetadataViewModel;
+      const title = lm?.title?.content || "Untitled Video";
+      const avatarA11y: string = lm?.image?.decoratedAvatarViewModel?.a11yLabel || "";
+      const channelFromA11y = avatarA11y.replace(/^Go to channel\s+/i, "").trim();
+      const channelTitle = channelFromA11y || playlistOwner || "Unknown Channel";
+
+      const thumbnails = lockup.contentImage?.thumbnailViewModel?.image?.sources || [];
+      const thumbnail = thumbnails[thumbnails.length - 1]?.url || "";
+
+      let duration = "";
+      const overlays = lockup.contentImage?.thumbnailViewModel?.overlays || [];
+      for (const ov of overlays) {
+        const badges = ov?.thumbnailBottomOverlayViewModel?.badges || [];
+        for (const b of badges) {
+          const text = b?.thumbnailBadgeViewModel?.text;
+          if (text && /^\d+(:\d{2}){1,2}$/.test(text.trim())) {
+            duration = text.trim();
+            break;
+          }
+        }
+        if (duration) break;
+      }
+      const durationSeconds = parseDurationTextToSeconds(duration);
+
+      videos.push({
+        videoId,
+        title,
+        description: "",
+        channelTitle,
+        thumbnail,
+        duration,
+        durationSeconds,
+        hasCaptions: undefined,
+        chapters: [],
+      });
+    }
   }
 
   return { playlistTitle, source: "html-fallback", videos };

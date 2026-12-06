@@ -688,7 +688,7 @@ export default function App() {
             activeVideoId: '',
           });
           setInfoMsg(
-            `Extracted transcripts & metadata for ${extracted.length} video(s). Copy Prompt 1 into AI Studio Chat, Codex, or Antigravity.`
+            `Extracted transcripts & metadata for ${extracted.length} video(s). Download Prompt 1 (.txt) to attach in AI Studio, Codex, or Antigravity.`
           );
         }
       } catch (err: any) {
@@ -1074,8 +1074,11 @@ export default function App() {
   };
 
   const downloadFile = (content: string, filename: string) => {
+    const mimeType = filename.toLowerCase().endsWith('.txt')
+      ? 'text/plain;charset=utf-8'
+      : 'text/markdown;charset=utf-8';
     const element = document.createElement('a');
-    const file = new Blob([content], { type: 'text/markdown' });
+    const file = new Blob([content], { type: mimeType });
     const objectUrl = URL.createObjectURL(file);
     element.href = objectUrl;
     element.download = filename;
@@ -1084,6 +1087,15 @@ export default function App() {
     document.body.removeChild(element);
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
   };
+
+  const playlistFileSlug = useMemo(() => {
+    const slug = (playlistTitle || 'youtube-playlist')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return slug || 'youtube-playlist';
+  }, [playlistTitle]);
 
   const activeVideo = useMemo(
     () => videos.find((v) => v.videoId === activeVideoId) || videos[0] || null,
@@ -1644,18 +1656,32 @@ export default function App() {
                             Step 1 • Per-Video Summaries
                           </span>
                           <h3 className="text-sm font-semibold text-white mt-0.5">
-                            Copy Video Transcripts Prompt ({ideBundles.length} videos extracted)
+                            Video Transcripts Prompt ({ideBundles.length} videos extracted)
                           </h3>
                         </div>
-                        <button
-                          type="button"
-                          disabled={!ideSummariesPrompt}
-                          onClick={() => copyToClipboard(ideSummariesPrompt, 'sum-prompt')}
-                          className="bg-accent text-bg px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
-                        >
-                          {copiedKey === 'sum-prompt' ? <Check size={13} /> : <ClipboardCopy size={13} />}
-                          {copiedKey === 'sum-prompt' ? 'Copied!' : 'Copy Prompt 1'}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!ideSummariesPrompt}
+                            onClick={() =>
+                              downloadFile(ideSummariesPrompt, `${playlistFileSlug}-prompt-1-summaries.txt`)
+                            }
+                            className="bg-accent text-bg px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                          >
+                            <Download size={13} />
+                            Download Prompt 1 (.txt)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!ideSummariesPrompt}
+                            onClick={() => copyToClipboard(ideSummariesPrompt, 'sum-prompt')}
+                            className="bg-white/10 hover:bg-white/15 border border-border text-white px-2.5 py-1.5 rounded-lg text-xs font-mono flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                            title="Copy prompt to clipboard"
+                          >
+                            {copiedKey === 'sum-prompt' ? <Check size={13} /> : <ClipboardCopy size={13} />}
+                            {copiedKey === 'sum-prompt' ? 'Copied!' : 'Copy'}
+                          </button>
+                        </div>
                       </div>
 
                       <textarea
@@ -1697,18 +1723,32 @@ export default function App() {
                             Step 2 • Single-Pass Master Blog
                           </span>
                           <h3 className="text-sm font-semibold text-white mt-0.5">
-                            Copy Master Blog Prompt ({state.researchNotes.length} summaries ready)
+                            Master Blog Prompt ({state.researchNotes.length} summaries ready)
                           </h3>
                         </div>
-                        <button
-                          type="button"
-                          disabled={!ideBlogPrompt}
-                          onClick={() => copyToClipboard(ideBlogPrompt, 'blog-prompt')}
-                          className="bg-accent text-bg px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
-                        >
-                          {copiedKey === 'blog-prompt' ? <Check size={13} /> : <ClipboardCopy size={13} />}
-                          {copiedKey === 'blog-prompt' ? 'Copied!' : 'Copy Prompt 2'}
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={!ideBlogPrompt}
+                            onClick={() =>
+                              downloadFile(ideBlogPrompt, `${playlistFileSlug}-prompt-2-master-blog.txt`)
+                            }
+                            className="bg-accent text-bg px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                          >
+                            <Download size={13} />
+                            Download Prompt 2 (.txt)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!ideBlogPrompt}
+                            onClick={() => copyToClipboard(ideBlogPrompt, 'blog-prompt')}
+                            className="bg-white/10 hover:bg-white/15 border border-border text-white px-2.5 py-1.5 rounded-lg text-xs font-mono flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                            title="Copy prompt to clipboard"
+                          >
+                            {copiedKey === 'blog-prompt' ? <Check size={13} /> : <ClipboardCopy size={13} />}
+                            {copiedKey === 'blog-prompt' ? 'Copied!' : 'Copy'}
+                          </button>
+                        </div>
                       </div>
 
                       <textarea
