@@ -92,3 +92,90 @@ export interface AIProviderOption {
   available: boolean;
   models: { id: string; label: string; description: string }[];
 }
+
+export type AppMode = 'playlist' | 'slides-studio';
+
+export interface SlideCropSettings {
+  enabled: boolean;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface SlideOcrSettings {
+  method: 'local' | 'ocr_space';
+  engine: '3' | '2' | '1';
+  language: 'auto' | 'eng';
+  isTable: boolean;
+  apiKey: string;
+  cropMode: 'auto' | 'manual';
+}
+
+export interface SlideJobSettings {
+  sampleIntervalSeconds: number;
+  maxSamples: number;
+  maxSlides: number;
+  hashThreshold: number;
+  useOcr: boolean;
+  ocrSettings: SlideOcrSettings;
+  crop: SlideCropSettings;
+  startTimeSeconds: number;
+  endTimeSeconds: number;
+  previewSeconds: number;
+  manualSeconds: number;
+}
+
+export interface SlideItem {
+  id: string;
+  slideNumber: number;
+  imageUrl: string;
+  ocrText: string;
+  timestampSeconds: number;
+  timestampFormatted: string;
+  source: 'auto' | 'manual';
+  note: string;
+  width: number;
+  height: number;
+}
+
+export interface SlideJob {
+  id: string;
+  label: string;
+  sourceType: 'youtube' | 'local' | 'playlist';
+  youtubeVideoId?: string;
+  fps: number;
+  frameCount: number;
+  durationSeconds: number;
+  width: number;
+  height: number;
+  useOcrInResults: boolean;
+  lastSampledCount?: number;
+  lastCappedNotice?: string | null;
+  hasPpt: boolean;
+  createdAt: string;
+  slides: SlideItem[];
+}
+
+export interface SlideTaskStatus {
+  taskId: string;
+  kind: 'download-youtube' | 'extract';
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  progress: number;
+  message: string;
+  phase: string;
+  job?: SlideJob;
+  jobIds?: string[];
+  tesseractMissing?: boolean;
+  cappedNotice?: string | null;
+  error?: string;
+}
+
+export interface SlideCapabilities {
+  pythonAvailable: boolean;
+  packages: Record<string, boolean>;
+  tesseractAvailable: boolean;
+  hasOcrSpaceEnvKey: boolean;
+  maxStudioJobs: number;
+  error?: string;
+}

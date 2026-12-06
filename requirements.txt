@@ -1,0 +1,7 @@
+opencv-python
+numpy
+Pillow
+imagehash
+pytesseract
+yt-dlp
+python-pptx

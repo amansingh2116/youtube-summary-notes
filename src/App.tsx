@@ -9,8 +9,11 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Film,
+  Images,
   Layers,
   Loader2,
+  NotebookPen,
   Play,
   RefreshCw,
   RotateCcw,
@@ -31,12 +34,28 @@ import remarkGfm from 'remark-gfm';
 import {
   AIEngineMode,
   AIProviderOption,
+  AppMode,
   OutputMode,
   ResearchNote,
+  SlideCapabilities,
+  SlideItem,
+  SlideJob,
+  SlideJobSettings,
+  SlideTaskStatus,
   SynthesisState,
   TranscriptPayload,
   VideoMetadata,
 } from './types';
+import {
+  createDefaultJobSettings,
+  fetchSlideCapabilities,
+  fetchSlideJobs,
+  pollSlideTask,
+  startYouTubeDownloadTask,
+} from './slidesClient';
+import { VideoSlidesWorkbench } from './components/VideoSlidesWorkbench';
+import { VideoNotesPanel } from './components/VideoNotesPanel';
+import { SlidesStudioMode } from './components/SlidesStudioMode';
 import {
   DEFAULT_MASTER_BLOG_PROMPT,
   DEFAULT_VIDEO_SUMMARY_PROMPT,
@@ -51,10 +70,24 @@ import {
 
 type DetailLevel = 'concise' | 'exhaustive';
 type ReaderMode = 'video' | 'master-blog' | 'ide-workbench';
-type VideoSubTab = 'summary' | 'transcript' | 'details';
+type VideoSubTab = 'summary' | 'transcript' | 'slides' | 'notes' | 'details';
 type VideoPromptMode = 'default' | 'default-plus-custom' | 'custom';
 type BlogPromptMode = 'default' | 'custom';
 type BlogSynthesisStrategy = 'cumulative-per-video' | 'single-pass';
+
+const SLIDE_SETTINGS_STORAGE_KEY = 'chronicle_slide_settings_v1';
+const VIDEO_NOTES_STORAGE_KEY = 'chronicle_video_notes_v1';
+
+function loadSavedRecord<T>(key: string): Record<string, T> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 interface UserSettings {
   defaultOutputMode: OutputMode;
@@ -152,9 +185,26 @@ export default function App() {
   const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
 
   // Navigation & responsive layout state
+  const [appMode, setAppMode] = useState<AppMode>('playlist');
   const [readerMode, setReaderMode] = useState<ReaderMode>('video');
   const [videoSubTab, setVideoSubTab] = useState<VideoSubTab>('summary');
   const [mobilePane, setMobilePane] = useState<'sidebar' | 'reader'>('sidebar');
+
+  // Slide Extractor & Notes Workbench state
+  const [slideCapabilities, setSlideCapabilities] = useState<SlideCapabilities | null>(null);
+  const [slideJobs, setSlideJobs] = useState<SlideJob[]>([]);
+  const [maxStudioJobs, setMaxStudioJobs] = useState<number>(5);
+  const [activeStudioJobId, setActiveStudioJobId] = useState<string | null>(null);
+  const [jobSettingsMap, setJobSettingsMap] = useState<Record<string, SlideJobSettings>>(() =>
+    loadSavedRecord<SlideJobSettings>(SLIDE_SETTINGS_STORAGE_KEY)
+  );
+  const [videoNotesMap, setVideoNotesMap] = useState<Record<string, string>>(() =>
+    loadSavedRecord<string>(VIDEO_NOTES_STORAGE_KEY)
+  );
+  const [playlistSlideLoadVideoId, setPlaylistSlideLoadVideoId] = useState<string | null>(null);
+  const [playlistSlideLoadTask, setPlaylistSlideLoadTask] = useState<SlideTaskStatus | null>(null);
+  const [playlistSlideLoadError, setPlaylistSlideLoadError] = useState<string | null>(null);
+  const [playlistCurrentTsMap, setPlaylistCurrentTsMap] = useState<Record<string, number>>({});
 
   // Settings modal & persistent dynamic preferences
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -256,6 +306,37 @@ export default function App() {
   }, [customBlogPrompt]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(SLIDE_SETTINGS_STORAGE_KEY, JSON.stringify(jobSettingsMap));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [jobSettingsMap]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VIDEO_NOTES_STORAGE_KEY, JSON.stringify(videoNotesMap));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [videoNotesMap]);
+
+  const refreshSlideJobs = async () => {
+    try {
+      const data = await fetchSlideJobs();
+      setSlideJobs(data.jobs || []);
+      setMaxStudioJobs(data.maxStudioJobs || 5);
+    } catch (err) {
+      console.warn('Could not load slide jobs:', err);
+    }
+  };
+
+  useEffect(() => {
+    fetchSlideCapabilities()
+      .then((cap) => setSlideCapabilities(cap))
+      .catch(() => {});
+    refreshSlideJobs();
+
     fetchAIConfig()
       .then((cfg) => {
         setProviders(cfg.providers);
@@ -1102,6 +1183,93 @@ export default function App() {
     [videos, activeVideoId]
   );
 
+  const activePlaylistSlideJob = useMemo(() => {
+    if (!activeVideo) return null;
+    return slideJobs.find((j) => j.youtubeVideoId === activeVideo.videoId) || null;
+  }, [activeVideo, slideJobs]);
+
+  const studioJobs = useMemo(
+    () => slideJobs.filter((j) => j.sourceType === 'youtube' || j.sourceType === 'local'),
+    [slideJobs]
+  );
+
+  const getJobSettings = (job: SlideJob): SlideJobSettings => {
+    const existing = jobSettingsMap[job.id];
+    if (existing) return existing;
+    return createDefaultJobSettings(job.durationSeconds);
+  };
+
+  const handleChangeJobSettings = (jobId: string, next: SlideJobSettings) => {
+    setJobSettingsMap((prev) => ({ ...prev, [jobId]: next }));
+  };
+
+  const handleJobUpdated = (updatedJob: SlideJob) => {
+    setSlideJobs((prev) => {
+      const exists = prev.some((j) => j.id === updatedJob.id);
+      if (exists) return prev.map((j) => (j.id === updatedJob.id ? updatedJob : j));
+      return [...prev, updatedJob];
+    });
+  };
+
+  const getNotesKeyForJob = (job: SlideJob): string => {
+    return job.youtubeVideoId || `studio:${job.id}`;
+  };
+
+  const handleLoadPlaylistVideoForSlides = async (
+    video: VideoMetadata,
+    openStudioAfter = false
+  ) => {
+    setPlaylistSlideLoadError(null);
+    setPlaylistSlideLoadVideoId(video.videoId);
+    setPlaylistSlideLoadTask(null);
+    try {
+      const url = `https://www.youtube.com/watch?v=${video.videoId}`;
+      const res = await startYouTubeDownloadTask({
+        urls: [url],
+        queueMode: openStudioAfter ? 'studio' : 'playlist',
+        labels: { [video.videoId]: video.title, [url]: video.title },
+      });
+
+      let loadedJob = res.job || null;
+      if (res.taskId) {
+        const finalStatus = await pollSlideTask(res.taskId, (s) => setPlaylistSlideLoadTask(s));
+        loadedJob = finalStatus.job || null;
+      }
+      await refreshSlideJobs();
+      if (openStudioAfter && loadedJob) {
+        setActiveStudioJobId(loadedJob.id);
+        setAppMode('slides-studio');
+      }
+    } catch (err: any) {
+      setPlaylistSlideLoadError(
+        err?.message || 'Failed to download YouTube video for slide extraction.'
+      );
+    } finally {
+      setPlaylistSlideLoadVideoId(null);
+      setPlaylistSlideLoadTask(null);
+    }
+  };
+
+  const handleInsertPlaylistSlideIntoNotes = (videoId: string, slide: SlideItem) => {
+    const prev = videoNotesMap[videoId] || '';
+    const lines = [
+      `### Slide ${slide.slideNumber} (${slide.timestampFormatted || 'Captured'})`,
+    ];
+    if (slide.note?.trim()) lines.push(`**Slide Note:** ${slide.note.trim()}`);
+    if (slide.ocrText?.trim()) {
+      lines.push(
+        `**OCR Text:**\n${slide.ocrText
+          .trim()
+          .split('\n')
+          .map((l) => `> ${l}`)
+          .join('\n')}`
+      );
+    }
+    const next = prev.trimEnd() ? `${prev.trimEnd()}\n\n${lines.join('\n\n')}` : lines.join('\n\n');
+    setVideoNotesMap((curr) => ({ ...curr, [videoId]: next }));
+    setInfoMsg(`Inserted Slide ${slide.slideNumber} into "${activeVideo?.title || 'Video'}" Notes.`);
+  };
+
   const activeNote = useMemo(
     () => (activeVideo ? state.researchNotes.find((n) => n.videoId === activeVideo.videoId) || null : null),
     [activeVideo, state.researchNotes]
@@ -1168,101 +1336,150 @@ export default function App() {
     <div className="h-screen w-full bg-bg flex flex-col overflow-hidden selection:bg-accent selection:text-bg">
       {/* Top Heading & Control Bar */}
       <header className="border-b border-border bg-panel/70 backdrop-blur px-4 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="bg-accent p-1.5 rounded shrink-0">
-            <ScrollText size={18} className="text-bg" />
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="bg-accent p-1.5 rounded shrink-0">
+              <ScrollText size={18} className="text-bg" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base font-bold tracking-tighter text-white leading-none">
+                CHRONICLE<span className="text-accent underline decoration-2 underline-offset-4 ml-1">AI</span>
+              </h1>
+              <p className="text-[11px] font-mono text-text-dim truncate mt-0.5 max-w-[200px] sm:max-w-[260px]">
+                {appMode === 'slides-studio'
+                  ? 'Slide Extractor & Notes Studio'
+                  : playlistTitle || 'YouTube Playlist Synthesis Workbench'}
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h1 className="text-base font-bold tracking-tighter text-white leading-none">
-              CHRONICLE<span className="text-accent underline decoration-2 underline-offset-4 ml-1">AI</span>
-            </h1>
-            <p className="text-[11px] font-mono text-text-dim truncate mt-0.5 max-w-[240px] sm:max-w-[320px]">
-              {playlistTitle || 'YouTube Playlist Synthesis Workbench'}
-            </p>
+
+          {/* App Mode Switcher */}
+          <div className="flex items-center bg-bg border border-border rounded-lg p-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAppMode('playlist')}
+              className={`px-2.5 py-1.5 rounded-md text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                appMode === 'playlist'
+                  ? 'bg-accent text-bg font-bold'
+                  : 'text-text-dim hover:text-white'
+              }`}
+            >
+              <Youtube size={12} />
+              <span className="hidden md:inline">Playlist & Blog</span>
+              <span className="md:hidden">Playlist</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setAppMode('slides-studio')}
+              className={`px-2.5 py-1.5 rounded-md text-[11px] font-mono flex items-center gap-1.5 cursor-pointer transition-colors ${
+                appMode === 'slides-studio'
+                  ? 'bg-accent text-bg font-bold'
+                  : 'text-text-dim hover:text-white'
+              }`}
+            >
+              <Film size={12} />
+              <span className="hidden md:inline">Slide & Note Studio</span>
+              <span className="md:hidden">Slides</span>
+              {studioJobs.length > 0 && (
+                <span
+                  className={`text-[9px] px-1.5 py-0.2 rounded-full ${
+                    appMode === 'slides-studio' ? 'bg-bg/20 text-bg' : 'bg-accent/15 text-accent'
+                  }`}
+                >
+                  {studioJobs.length}
+                </span>
+              )}
+            </button>
           </div>
         </div>
 
-        {/* Playlist URL Input + Load */}
-        <form onSubmit={handleLoadPlaylist} className="flex items-center gap-2 flex-1 min-w-[260px] max-w-xl">
-          <div className="flex items-center gap-2 bg-bg border border-border focus-within:border-accent/60 rounded-lg pl-3 pr-2 py-1.5 flex-1 transition-colors">
-            <Search size={14} className="text-text-dim shrink-0" />
-            <input
-              type="text"
-              placeholder="Paste YouTube Playlist URL or ID..."
-              value={playlistUrl}
-              onChange={(e) => setPlaylistUrl(e.target.value)}
-              className="flex-1 bg-transparent text-xs outline-none text-white placeholder:text-text-dim"
+        {/* Playlist URL Input + Load (shown in Playlist Mode) */}
+        {appMode === 'playlist' && (
+          <form onSubmit={handleLoadPlaylist} className="flex items-center gap-2 flex-1 min-w-[240px] max-w-xl">
+            <div className="flex items-center gap-2 bg-bg border border-border focus-within:border-accent/60 rounded-lg pl-3 pr-2 py-1.5 flex-1 transition-colors">
+              <Search size={14} className="text-text-dim shrink-0" />
+              <input
+                type="text"
+                placeholder="Paste YouTube Playlist URL or ID..."
+                value={playlistUrl}
+                onChange={(e) => setPlaylistUrl(e.target.value)}
+                className="flex-1 bg-transparent text-xs outline-none text-white placeholder:text-text-dim"
+                disabled={isLoadingPlaylist || isProcessing}
+              />
+            </div>
+            <button
+              type="submit"
               disabled={isLoadingPlaylist || isProcessing}
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={isLoadingPlaylist || isProcessing}
-            className="bg-panel border border-border hover:border-accent/60 text-white px-3.5 py-2 rounded-lg text-xs font-mono uppercase tracking-wider transition-colors disabled:opacity-50 flex items-center gap-1.5 shrink-0 cursor-pointer"
-          >
-            {isLoadingPlaylist ? (
-              <Loader2 size={13} className="animate-spin" />
-            ) : (
-              <Youtube size={13} className="text-accent" />
-            )}
-            {isLoadingPlaylist ? 'Loading...' : 'Load'}
-          </button>
-        </form>
+              className="bg-panel border border-border hover:border-accent/60 text-white px-3.5 py-2 rounded-lg text-xs font-mono uppercase tracking-wider transition-colors disabled:opacity-50 flex items-center gap-1.5 shrink-0 cursor-pointer"
+            >
+              {isLoadingPlaylist ? (
+                <Loader2 size={13} className="animate-spin" />
+              ) : (
+                <Youtube size={13} className="text-accent" />
+              )}
+              {isLoadingPlaylist ? 'Loading...' : 'Load'}
+            </button>
+          </form>
+        )}
 
         {/* Action Controls + Settings */}
         <div className="flex items-center gap-2 flex-wrap">
-          {isProcessing || isCompilingBlog ? (
-            <button
-              type="button"
-              onClick={handleStopEngine}
-              className="bg-red-500 hover:bg-red-600 text-white px-3.5 py-2 rounded-lg text-xs font-bold font-mono tracking-wider transition-colors flex items-center gap-1.5 cursor-pointer"
-            >
-              <StopCircle size={14} />
-              STOP ENGINE
-            </button>
-          ) : (
+          {appMode === 'playlist' && (
             <>
-              <button
-                type="button"
-                onClick={() => handleRunSynthesis(false)}
-                disabled={isLoadingPlaylist || selectedIds.size === 0}
-                className="bg-accent text-bg px-3.5 py-2 rounded-lg text-xs font-bold font-mono tracking-wider hover:opacity-90 transition-opacity disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
-              >
-                <Play size={13} />
-                {selectedProvider === 'ide-assistant'
-                  ? `PREPARE IDE (${selectedIds.size})`
-                  : `SUMMARIZE (${selectedIds.size})`}
-              </button>
-
-              {failedCount > 0 && selectedProvider !== 'ide-assistant' && (
+              {isProcessing || isCompilingBlog ? (
                 <button
                   type="button"
-                  onClick={() => handleRunSynthesis(true)}
-                  className="bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 px-3 py-2 rounded-lg text-xs font-mono font-bold tracking-wider transition-colors flex items-center gap-1.5 cursor-pointer"
+                  onClick={handleStopEngine}
+                  className="bg-red-500 hover:bg-red-600 text-white px-3.5 py-2 rounded-lg text-xs font-bold font-mono tracking-wider transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
-                  <RefreshCw size={12} />
-                  RETRY FAILED ({failedCount})
+                  <StopCircle size={14} />
+                  STOP ENGINE
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleRunSynthesis(false)}
+                    disabled={isLoadingPlaylist || selectedIds.size === 0}
+                    className="bg-accent text-bg px-3.5 py-2 rounded-lg text-xs font-bold font-mono tracking-wider hover:opacity-90 transition-opacity disabled:opacity-40 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Play size={13} />
+                    {selectedProvider === 'ide-assistant'
+                      ? `PREPARE IDE (${selectedIds.size})`
+                      : `SUMMARIZE (${selectedIds.size})`}
+                  </button>
+
+                  {failedCount > 0 && selectedProvider !== 'ide-assistant' && (
+                    <button
+                      type="button"
+                      onClick={() => handleRunSynthesis(true)}
+                      className="bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/50 text-amber-200 px-3 py-2 rounded-lg text-xs font-mono font-bold tracking-wider transition-colors flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw size={12} />
+                      RETRY FAILED ({failedCount})
+                    </button>
+                  )}
+                </>
+              )}
+
+              {selectedProvider === 'ide-assistant' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setReaderMode('ide-workbench');
+                    setMobilePane('reader');
+                  }}
+                  className={`px-3 py-2 rounded-lg text-xs font-mono border transition-colors flex items-center gap-1.5 cursor-pointer ${
+                    readerMode === 'ide-workbench'
+                      ? 'bg-accent/15 border-accent/50 text-accent'
+                      : 'bg-panel border-border text-text-main hover:border-accent/40'
+                  }`}
+                >
+                  <Terminal size={13} />
+                  IDE Prompts
                 </button>
               )}
             </>
-          )}
-
-          {selectedProvider === 'ide-assistant' && (
-            <button
-              type="button"
-              onClick={() => {
-                setReaderMode('ide-workbench');
-                setMobilePane('reader');
-              }}
-              className={`px-3 py-2 rounded-lg text-xs font-mono border transition-colors flex items-center gap-1.5 cursor-pointer ${
-                readerMode === 'ide-workbench'
-                  ? 'bg-accent/15 border-accent/50 text-accent'
-                  : 'bg-panel border-border text-text-main hover:border-accent/40'
-              }`}
-            >
-              <Terminal size={13} />
-              IDE Prompts
-            </button>
           )}
 
           <button
@@ -1308,6 +1525,28 @@ export default function App() {
         </div>
       )}
 
+      {appMode === 'slides-studio' ? (
+        <SlidesStudioMode
+          studioJobs={studioJobs}
+          activeStudioJobId={activeStudioJobId}
+          onSelectStudioJob={setActiveStudioJobId}
+          onJobsChanged={refreshSlideJobs}
+          onJobUpdated={handleJobUpdated}
+          getJobSettings={getJobSettings}
+          onChangeJobSettings={handleChangeJobSettings}
+          capabilities={slideCapabilities}
+          maxStudioJobs={maxStudioJobs}
+          playlistVideos={videos}
+          getNotesForJob={(job) => videoNotesMap[getNotesKeyForJob(job)] || ''}
+          onChangeNotesForJob={(job, val) =>
+            setVideoNotesMap((prev) => ({ ...prev, [getNotesKeyForJob(job)]: val }))
+          }
+          onDownloadFile={downloadFile}
+          onCopyText={copyToClipboard}
+          copiedKey={copiedKey}
+        />
+      ) : (
+      <>
       {/* Mobile Pane Switcher (< lg) */}
       <div className="lg:hidden flex border-b border-border bg-panel/60 px-3 pt-2 gap-2 shrink-0">
         <button
@@ -1479,6 +1718,8 @@ export default function App() {
                   (isProcessing && progress.activeVideoId === video.videoId) ||
                   singleVideoBusyId === video.videoId;
                 const isActive = readerMode === 'video' && activeVideo?.videoId === video.videoId;
+                const videoSlideJob = slideJobs.find((j) => j.youtubeVideoId === video.videoId);
+                const hasPersonalNote = Boolean(videoNotesMap[video.videoId]?.trim());
 
                 return (
                   <div
@@ -1593,6 +1834,18 @@ export default function App() {
                         {Boolean(videoCustomPrompts[video.videoId]?.trim()) && (
                           <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border bg-accent/10 border-accent/35 text-accent">
                             Custom Prompt
+                          </span>
+                        )}
+
+                        {videoSlideJob && videoSlideJob.slides.length > 0 && (
+                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border bg-accent/10 border-accent/35 text-accent">
+                            Slides: {videoSlideJob.slides.length}
+                          </span>
+                        )}
+
+                        {hasPersonalNote && (
+                          <span className="text-[9px] font-mono px-1.5 py-0.5 rounded border bg-emerald-500/10 border-emerald-500/35 text-emerald-300">
+                            Notes ✓
                           </span>
                         )}
                       </div>
@@ -2223,7 +2476,7 @@ export default function App() {
                       </div>
 
                       {/* Reader Sub-Tabs for this Video */}
-                      <div className="flex items-center gap-4 border-t border-border/60 pt-2">
+                      <div className="flex items-center flex-wrap gap-4 border-t border-border/60 pt-2">
                         <button
                           type="button"
                           onClick={() => setVideoSubTab('summary')}
@@ -2248,6 +2501,33 @@ export default function App() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => setVideoSubTab('slides')}
+                          className={`text-[11px] font-mono uppercase tracking-wider transition-colors cursor-pointer flex items-center gap-1 ${
+                            videoSubTab === 'slides'
+                              ? 'text-accent font-bold'
+                              : 'text-text-dim hover:text-white'
+                          }`}
+                        >
+                          <Images size={12} />
+                          Slides & OCR
+                          {activePlaylistSlideJob && activePlaylistSlideJob.slides.length > 0
+                            ? ` (${activePlaylistSlideJob.slides.length})`
+                            : ''}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVideoSubTab('notes')}
+                          className={`text-[11px] font-mono uppercase tracking-wider transition-colors cursor-pointer flex items-center gap-1 ${
+                            videoSubTab === 'notes'
+                              ? 'text-accent font-bold'
+                              : 'text-text-dim hover:text-white'
+                          }`}
+                        >
+                          <NotebookPen size={12} />
+                          Notes {videoNotesMap[activeVideo.videoId]?.trim() ? '✓' : ''}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => setVideoSubTab('details')}
                           className={`text-[11px] font-mono uppercase tracking-wider transition-colors cursor-pointer ${
                             videoSubTab === 'details'
@@ -2262,7 +2542,13 @@ export default function App() {
 
                     {/* Scrollable Single-Video Body */}
                     <div className="flex-1 overflow-y-auto p-6 sm:p-8 lg:p-10 custom-scrollbar bg-gradient-to-b from-transparent to-black/20">
-                      <div className="max-w-3xl mx-auto space-y-6">
+                      <div
+                        className={`${
+                          videoSubTab === 'slides' || videoSubTab === 'notes'
+                            ? 'max-w-5xl'
+                            : 'max-w-3xl'
+                        } mx-auto space-y-6`}
+                      >
                         {/* Optional Per-Video Custom Prompt Card */}
                         <div className="bg-black/25 border border-border rounded-xl overflow-hidden">
                           <div
@@ -2512,6 +2798,137 @@ export default function App() {
                               </p>
                             )}
                           </div>
+                        ) : videoSubTab === 'slides' ? (
+                          <div className="space-y-5">
+                            {slideCapabilities && !slideCapabilities.pythonAvailable && (
+                              <div className="bg-amber-500/10 border border-amber-500/40 text-amber-200 px-4 py-3 rounded-xl text-xs">
+                                <strong className="text-white">Slide Engine Unavailable:</strong>{' '}
+                                {slideCapabilities.error ||
+                                  'Python 3 with opencv-python, Pillow, imagehash, pytesseract, yt-dlp, and python-pptx is required on the server.'}
+                              </div>
+                            )}
+
+                            {playlistSlideLoadError && (
+                              <div className="bg-red-500/10 border border-red-500/40 text-red-200 px-4 py-3 rounded-xl text-xs flex items-center justify-between gap-2">
+                                <span>{playlistSlideLoadError}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setPlaylistSlideLoadError(null)}
+                                  className="cursor-pointer"
+                                >
+                                  <X size={14} />
+                                </button>
+                              </div>
+                            )}
+
+                            {activePlaylistSlideJob ? (
+                              <VideoSlidesWorkbench
+                                job={activePlaylistSlideJob}
+                                settings={getJobSettings(activePlaylistSlideJob)}
+                                onChangeSettings={(next) =>
+                                  handleChangeJobSettings(activePlaylistSlideJob.id, next)
+                                }
+                                onJobUpdated={handleJobUpdated}
+                                capabilities={slideCapabilities}
+                                videoNotes={videoNotesMap[activeVideo.videoId] || ''}
+                                onInsertSlideIntoNotes={(slide) =>
+                                  handleInsertPlaylistSlideIntoNotes(activeVideo.videoId, slide)
+                                }
+                                onCurrentTimestampChange={(sec) =>
+                                  setPlaylistCurrentTsMap((prev) => ({
+                                    ...prev,
+                                    [activeVideo.videoId]: sec,
+                                  }))
+                                }
+                                onCopyText={copyToClipboard}
+                                copiedKey={copiedKey}
+                              />
+                            ) : (
+                              <div className="bg-black/25 border border-border rounded-xl p-8 text-center space-y-4">
+                                <Images size={44} strokeWidth={1.1} className="mx-auto text-accent/55" />
+                                <div className="space-y-1.5 max-w-lg mx-auto">
+                                  <h3 className="font-serif italic text-2xl text-white">
+                                    Extract Presentation Slides & OCR
+                                  </h3>
+                                  <p className="text-xs text-text-dim leading-relaxed">
+                                    Download this playlist video locally on the server via <code className="font-mono text-white">yt-dlp</code> to configure visual crop bounds, select a video time range, extract unique slides with perceptual hashing, capture exact frames manually, run local Tesseract or OCR.space OCR, and export PNG/ZIP/PowerPoint.
+                                  </p>
+                                </div>
+
+                                {playlistSlideLoadVideoId === activeVideo.videoId ? (
+                                  <div className="max-w-md mx-auto bg-bg/80 border border-accent/35 rounded-xl p-4 space-y-2 text-left">
+                                    <div className="flex items-center justify-between text-xs font-mono">
+                                      <span className="text-white flex items-center gap-2">
+                                        <Loader2 size={13} className="animate-spin text-accent" />
+                                        {playlistSlideLoadTask?.message || 'Downloading video...'}
+                                      </span>
+                                      <span className="text-accent font-bold">
+                                        {Math.round((playlistSlideLoadTask?.progress || 0) * 100)}%
+                                      </span>
+                                    </div>
+                                    <div className="w-full h-1.5 bg-panel rounded-full overflow-hidden">
+                                      <div
+                                        className="h-full bg-accent transition-all duration-300"
+                                        style={{
+                                          width: `${Math.round(
+                                            (playlistSlideLoadTask?.progress || 0) * 100
+                                          )}%`,
+                                        }}
+                                      />
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center justify-center gap-3 flex-wrap pt-2">
+                                    <button
+                                      type="button"
+                                      disabled={
+                                        playlistSlideLoadVideoId !== null ||
+                                        (slideCapabilities !== null && !slideCapabilities.pythonAvailable)
+                                      }
+                                      onClick={() => handleLoadPlaylistVideoForSlides(activeVideo, false)}
+                                      className="bg-accent text-bg px-4 py-2.5 rounded-lg text-xs font-mono font-bold uppercase tracking-wider flex items-center gap-2 disabled:opacity-40 cursor-pointer"
+                                    >
+                                      <Images size={14} />
+                                      Load Video for Slide Extraction
+                                    </button>
+                                    {studioJobs.length < maxStudioJobs && (
+                                      <button
+                                        type="button"
+                                        disabled={
+                                          playlistSlideLoadVideoId !== null ||
+                                          (slideCapabilities !== null &&
+                                            !slideCapabilities.pythonAvailable)
+                                        }
+                                        onClick={() =>
+                                          handleLoadPlaylistVideoForSlides(activeVideo, true)
+                                        }
+                                        className="bg-bg border border-border hover:border-accent/50 text-text-main px-4 py-2.5 rounded-lg text-xs font-mono uppercase tracking-wider flex items-center gap-2 disabled:opacity-40 cursor-pointer"
+                                      >
+                                        <Film size={14} className="text-accent" />
+                                        Open in Slide Studio
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        ) : videoSubTab === 'notes' ? (
+                          <VideoNotesPanel
+                            title={activeVideo.title}
+                            subtitle={`${activeVideo.channelTitle}${activeVideo.duration ? ` • ${activeVideo.duration}` : ''}`}
+                            notes={videoNotesMap[activeVideo.videoId] || ''}
+                            onChangeNotes={(val) =>
+                              setVideoNotesMap((prev) => ({ ...prev, [activeVideo.videoId]: val }))
+                            }
+                            slides={activePlaylistSlideJob?.slides || []}
+                            summaryNote={activeNote}
+                            currentTimestampSeconds={playlistCurrentTsMap[activeVideo.videoId] || 0}
+                            onDownloadFile={downloadFile}
+                            onCopyText={copyToClipboard}
+                            copiedKey={copiedKey}
+                            fileSlug={activeVideo.videoId}
+                          />
                         ) : (
                           /* Video Details & Chapters Tab */
                           <div className="space-y-5">
@@ -2580,6 +2997,8 @@ export default function App() {
           </AnimatePresence>
         </main>
       </div>
+      </>
+      )}
 
       {/* Settings Modal */}
       {isSettingsOpen && (

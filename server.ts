@@ -6,6 +6,7 @@ import { YoutubeTranscript } from "youtube-transcript";
 import { getSubtitles } from "youtube-captions-scraper";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
+import { createSlidesRouter } from "./server/slidesRoutes";
 
 dotenv.config();
 
@@ -823,6 +824,13 @@ async function startServer() {
     max: 60,
     label: "AI synthesis",
   });
+  const slidesApiLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 600,
+    label: "Slide & video processing",
+  });
+
+  app.use("/api/slides", slidesApiLimiter, createSlidesRouter());
 
   // Healthcheck for cloud hosts (Render, Railway, Cloud Run, Fly.io, Docker)
   app.get("/api/health", (_req, res) => {
