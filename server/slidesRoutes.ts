@@ -493,6 +493,16 @@ export function createSlidesRouter(): express.Router {
                 { onSpawn: (c) => (task.child = c) }
               );
               videoMeta.videoPath = cachedVideoPath;
+              const cachedMetaPath = `${cachedVideoPath}.meta.json`;
+              if (fs.existsSync(cachedMetaPath)) {
+                try {
+                  const cachedMeta = JSON.parse(fs.readFileSync(cachedMetaPath, "utf-8"));
+                  if (cachedMeta?.title) videoMeta.title = cachedMeta.title;
+                  if (cachedMeta?.channelTitle) videoMeta.channelTitle = cachedMeta.channelTitle;
+                } catch {
+                  // ignore corrupt metadata sidecar
+                }
+              }
             } else {
               task.message = `Downloading video ${i + 1}/${itemsToProcess.length} (${videoId}) via yt-dlp...`;
               videoMeta = await runSlideEngine(

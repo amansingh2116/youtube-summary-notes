@@ -17,6 +17,9 @@ ChronicleAI is a full-stack YouTube & local video knowledge workbench. It turns 
   - **Summarize Only** or **Summaries + Master Blog** mode.
   - **Cumulative Rewrite (Per Video)** or **Single-Pass Synthesis (Low Token)**.
   - Editable **General Video Prompt**, **Per-Video Custom Prompt**, **Settings Master Blog Prompt**, and **Optional Custom Master Blog Prompt**.
+- **Dynamic Multi-Provider AI & Model Switching**:
+  - Live header model switcher + dynamic model discovery (`GET /api/ai/config`, `POST /api/ai/discover-models`) supporting **Google Gemini / AI Studio**, **OpenAI / OpenAI-compatible** endpoints (OpenRouter, Groq, LM Studio, and auto-detected local **Ollama**), **Anthropic Claude**, **Local IDE CLIs** (auto-detected `agy` Antigravity CLI, `codex`, `claude`, `gemini` CLIs), and custom model ID overrides.
+  - Supports both server `.env` secrets and optional browser-local runtime API keys / custom Base URLs in **Settings**.
 - **Zero-Token IDE Chat Assistant Mode**:
   - Extract transcripts/metadata with zero API calls and **Download Prompt 1 (.txt)** / **Download Prompt 2 (.txt)** (or copy to clipboard) to attach directly in **Google AI Studio**, **Codex**, **Antigravity**, **ChatGPT**, or **Claude**, then paste results back to render & export Markdown.
 
@@ -47,12 +50,13 @@ See [`docs/SLIDE_STUDIO_GUIDE.md`](docs/SLIDE_STUDIO_GUIDE.md) for the complete 
 ```text
 ├── server.ts                        # Express server, YouTube playlist/transcript & AI routes, Vite/static hosting
 ├── server/
+│   ├── aiProviders.ts               # Dynamic AI model discovery, API providers & Local IDE CLI runners (agy, codex, claude, gemini)
 │   └── slidesRoutes.ts              # /api/slides/* REST endpoints, streaming upload, task queue & exports
 ├── scripts/
 │   └── slide_engine.py              # Python OpenCV, imagehash, Tesseract/OCR.space, yt-dlp & python-pptx worker
 ├── src/
 │   ├── App.tsx                      # Main workbench, Playlist & Blog mode, mode switcher & persistent state
-│   ├── aiClient.ts                  # Client helpers for summarization, Master Blog & IDE prompt builders
+│   ├── aiClient.ts                  # Client helpers for summarization, Master Blog, model discovery & IDE prompt builders
 │   ├── slidesClient.ts              # Typed client for /api/slides/* APIs and task polling
 │   ├── types.ts                     # Shared TypeScript interfaces
 │   ├── index.css                    # Tailwind theme, Markdown styling & dual-range slider styles
@@ -63,6 +67,7 @@ See [`docs/SLIDE_STUDIO_GUIDE.md`](docs/SLIDE_STUDIO_GUIDE.md) for the complete 
 │       └── VideoSlidesWorkbench.tsx # Visual crop, time range, manual capture, OCR & slide gallery
 ├── docs/
 │   └── SLIDE_STUDIO_GUIDE.md        # Detailed guide for Slide & Note Studio, crop, OCR & exports
+├── Dockerfile                       # Container image including Node.js, Python 3, FFmpeg, and Tesseract
 ├── requirements.txt                 # Python dependencies for Slide & OCR Engine
 ├── package.json                     # Node.js dependencies and build scripts
 └── .env.example                     # Optional server-side API keys & configuration
@@ -72,7 +77,9 @@ See [`docs/SLIDE_STUDIO_GUIDE.md`](docs/SLIDE_STUDIO_GUIDE.md) for the complete 
 
 ## Security & Privacy Model
 
-- All external API keys (`GEMINI_API_KEY`, `YOUTUBE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OCR_SPACE_API_KEY`) live **strictly on the Express backend** via `.env` or host environment secrets—no keys are ever exposed in browser code.
+- Server-side API keys (`GEMINI_API_KEY`, `YOUTUBE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OCR_SPACE_API_KEY`) live strictly in `.env` or host environment variables and are never sent to the browser.
+- Optionally, you may enter **runtime API keys** or custom **OpenAI-compatible Base URLs** inside **Settings -> API Keys & Custom Endpoints**; these are stored only in your own browser (`localStorage`), forwarded per-request to your local Express backend, and never persisted on the server.
+- Local IDE / Agent CLIs (`agy`, `codex`, `claude`, `gemini`) run non-interactively using your own existing local IDE/CLI logins.
 - User settings, video selections, transcripts, summaries, personal study notes, and slide preferences live per-browser in client memory/`localStorage`.
 - Temporary downloaded/uploaded videos and extracted slides are stored in the OS temp directory (`SLIDES_CACHE_DIR`, defaulting to `<tmpdir>/chronicle-ai-slides`).
 
@@ -98,13 +105,18 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Edit `.env` and add any optional server-side keys:
+Edit `.env` and add any optional server-side keys, or configure runtime keys / local CLIs directly in the app:
 
-- `GEMINI_API_KEY` — Enables built-in Gemini models (`gemini-4-hydrogen`, `gemini-3.1-flash-lite`) and Gemini YouTube transcription fallback.
+- **Local IDE / Agent CLIs (No API key needed)**: ChronicleAI auto-detects installed & signed-in local CLI tools on `PATH` and exposes their live models in the top header dropdown:
+  - **Antigravity CLI (`agy`)** — Uses your signed-in Antigravity IDE session (`agy --output-format stream-json`).
+  - **OpenAI Codex CLI (`codex`)** — Reads locally cached Codex models from `~/.codex/models_cache.json` and executes non-interactively via `codex exec`.
+  - **Claude Code CLI (`claude`)** — Invokes `claude -p` (requires active Claude Code / configured API gateway access).
+  - **Gemini CLI (`gemini`)** — Enabled once signed in (`gemini` login or `GEMINI_API_KEY`).
+- `GEMINI_API_KEY` — Enables built-in Google Gemini / AI Studio dynamic model discovery (`POST /api/ai/discover-models`) and Gemini YouTube transcription fallback.
 - `YOUTUBE_API_KEY` — Recommended for full playlist metadata, durations, chapters, and tags (falls back to HTML extraction if left blank).
-- `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — Optional if you want to select GPT-4o or Claude models in **Settings**.
+- `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `ANTHROPIC_API_KEY` — Optional for OpenAI, OpenRouter, Groq, LM Studio, local **Ollama** (auto-detected on `127.0.0.1:11434`), or Anthropic models.
 - `OCR_SPACE_API_KEY` — Optional for OCR.space cloud OCR (can also be entered in the UI or left blank for the demo key).
-- Leave AI keys blank if you want to extract transcripts/slides/notes and run **IDE Chat Assistant (Zero-Token Mode)**.
+- Leave all keys blank if you want to use **Local IDE CLIs**, extract transcripts/slides/notes, or use **IDE Chat Assistant (Zero-Token Mode)** with downloadable `.txt` prompt files.
 
 ### Development Mode
 

@@ -2,6 +2,7 @@ import {
   AIEngineMode,
   AIProviderOption,
   ResearchNote,
+  RuntimeAIConfig,
   TopicCluster,
   TranscriptPayload,
   VideoMetadata,
@@ -32,11 +33,27 @@ async function safeFetchJson(resp: Response): Promise<any> {
   }
 }
 
-export async function fetchAIConfig(): Promise<AIConfigResponse> {
-  const resp = await fetch('/api/ai/config');
+export async function fetchAIConfig(refresh = false): Promise<AIConfigResponse> {
+  const resp = await fetch(`/api/ai/config${refresh ? '?refresh=1' : ''}`);
   const data = await safeFetchJson(resp);
   if (!resp.ok) {
     throw new Error(data.error || 'Failed to load AI configuration');
+  }
+  return data;
+}
+
+export async function discoverModelsViaServer(
+  runtimeConfig?: RuntimeAIConfig,
+  refresh = true
+): Promise<AIConfigResponse> {
+  const resp = await fetch('/api/ai/discover-models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ runtimeConfig, refresh }),
+  });
+  const data = await safeFetchJson(resp);
+  if (!resp.ok) {
+    throw new Error(data.error || 'Failed to discover AI models');
   }
   return data;
 }
@@ -49,6 +66,7 @@ export async function summarizeVideoViaServer(params: {
   detailLevel?: 'concise' | 'exhaustive';
   generalPrompt?: string;
   videoCustomPrompt?: string;
+  runtimeConfig?: RuntimeAIConfig;
   signal?: AbortSignal;
 }): Promise<{
   summary: string;
@@ -72,6 +90,7 @@ export async function summarizeVideoViaServer(params: {
       detailLevel: params.detailLevel || 'concise',
       generalPrompt: params.generalPrompt?.trim() || undefined,
       videoCustomPrompt: params.videoCustomPrompt?.trim() || undefined,
+      runtimeConfig: params.runtimeConfig,
     }),
   });
   const data = await safeFetchJson(resp);
@@ -96,6 +115,7 @@ export async function compileMasterBlogViaServer(params: {
     videoIndex: number;
     totalVideos: number;
   };
+  runtimeConfig?: RuntimeAIConfig;
   signal?: AbortSignal;
 }): Promise<{
   masterBlog: string;
@@ -116,6 +136,7 @@ export async function compileMasterBlogViaServer(params: {
       customBlogPrompt: params.customBlogPrompt?.trim() || undefined,
       existingMasterBlog: params.existingMasterBlog?.trim() || undefined,
       incrementalVideo: params.incrementalVideo,
+      runtimeConfig: params.runtimeConfig,
     }),
   });
   const data = await safeFetchJson(resp);

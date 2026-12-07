@@ -83,13 +83,22 @@ export interface SynthesisState {
 
 export type OutputMode = 'summaries-only' | 'summaries-and-blog';
 
-export type AIEngineMode = 'gemini' | 'openai' | 'anthropic' | 'ide-assistant';
+export type AIEngineMode = 'gemini' | 'openai' | 'anthropic' | 'local-cli' | 'ide-assistant';
+
+export interface RuntimeAIConfig {
+  geminiApiKey?: string;
+  openaiApiKey?: string;
+  openaiBaseUrl?: string;
+  anthropicApiKey?: string;
+  customModelId?: string;
+}
 
 export interface AIProviderOption {
   id: AIEngineMode;
   label: string;
   description: string;
   available: boolean;
+  source?: 'server-env' | 'runtime-key' | 'local-cli' | 'local-ollama' | 'built-in';
   models: { id: string; label: string; description: string }[];
 }
 

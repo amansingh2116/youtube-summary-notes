@@ -607,12 +607,23 @@ def cmd_download_youtube(args):
         raise RuntimeError("yt-dlp finished but the downloaded video file was not found.")
 
     fps, frame_count, duration_seconds, width, height = get_video_metadata_from_path(actual_path)
+    title = (info or {}).get("title") or f"YouTube Video ({video_id})"
+    channel_title = (info or {}).get("uploader") or (info or {}).get("channel") or ""
+    try:
+        with open(f"{actual_path}.meta.json", "w", encoding="utf-8") as meta_fp:
+            json.dump(
+                {"videoId": video_id, "title": title, "channelTitle": channel_title},
+                meta_fp,
+                ensure_ascii=False,
+            )
+    except Exception:
+        pass
     write_progress(progress_file, 1.0, "Video ready.", "done")
     return {
         "videoId": video_id,
         "videoPath": actual_path,
-        "title": (info or {}).get("title") or f"YouTube Video ({video_id})",
-        "channelTitle": (info or {}).get("uploader") or (info or {}).get("channel") or "",
+        "title": title,
+        "channelTitle": channel_title,
         "fps": fps,
         "frameCount": frame_count,
         "durationSeconds": duration_seconds,

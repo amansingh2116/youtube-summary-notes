@@ -37,6 +37,7 @@ import {
   AppMode,
   OutputMode,
   ResearchNote,
+  RuntimeAIConfig,
   SlideCapabilities,
   SlideItem,
   SlideJob,
@@ -63,6 +64,7 @@ import {
   buildIDEMasterBlogPrompt,
   buildIDESummariesPrompt,
   compileMasterBlogViaServer,
+  discoverModelsViaServer,
   fetchAIConfig,
   parseIDEJsonArrayResponse,
   summarizeVideoViaServer,
@@ -77,6 +79,18 @@ type BlogSynthesisStrategy = 'cumulative-per-video' | 'single-pass';
 
 const SLIDE_SETTINGS_STORAGE_KEY = 'chronicle_slide_settings_v1';
 const VIDEO_NOTES_STORAGE_KEY = 'chronicle_video_notes_v1';
+const RUNTIME_AI_CONFIG_KEY = 'chronicle_ai_runtime_keys_v1';
+
+function loadSavedRuntimeConfig(): RuntimeAIConfig {
+  try {
+    const raw = localStorage.getItem(RUNTIME_AI_CONFIG_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
 
 function loadSavedRecord<T>(key: string): Record<string, T> {
   try {
@@ -223,9 +237,17 @@ export default function App() {
   const [customBlogPrompt, setCustomBlogPrompt] = useState('');
   const customBlogPromptRef = useRef<string>('');
 
-  // Available AI engines from server
+  // Available AI engines from server + optional browser-local runtime keys
   const [providers, setProviders] = useState<AIProviderOption[]>([]);
   const [hasYouTubeApiKey, setHasYouTubeApiKey] = useState<boolean>(true);
+  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeAIConfig>(() => loadSavedRuntimeConfig());
+  const [draftRuntimeConfig, setDraftRuntimeConfig] = useState<RuntimeAIConfig>(() =>
+    loadSavedRuntimeConfig()
+  );
+  const runtimeConfigRef = useRef<RuntimeAIConfig>(runtimeConfig);
+  const [isDiscoveringModels, setIsDiscoveringModels] = useState(false);
+  const [showRuntimeKeys, setShowRuntimeKeys] = useState(false);
+  const [customModelInput, setCustomModelInput] = useState('');
 
   // Processing & status state
   const [isLoadingPlaylist, setIsLoadingPlaylist] = useState(false);
@@ -306,6 +328,15 @@ export default function App() {
   }, [customBlogPrompt]);
 
   useEffect(() => {
+    runtimeConfigRef.current = runtimeConfig;
+    try {
+      localStorage.setItem(RUNTIME_AI_CONFIG_KEY, JSON.stringify(runtimeConfig));
+    } catch {
+      // Ignore storage failures
+    }
+  }, [runtimeConfig]);
+
+  useEffect(() => {
     try {
       localStorage.setItem(SLIDE_SETTINGS_STORAGE_KEY, JSON.stringify(jobSettingsMap));
     } catch {
@@ -331,31 +362,46 @@ export default function App() {
     }
   };
 
+  const applyDiscoveredConfig = (cfg: { hasYouTubeApiKey: boolean; providers: AIProviderOption[] }) => {
+    setProviders(cfg.providers);
+    setHasYouTubeApiKey(cfg.hasYouTubeApiKey);
+    const currentProv = cfg.providers.find((p) => p.id === liveSettingsRef.current.provider);
+    if (currentProv && !currentProv.available) {
+      const preferredOrder: AIEngineMode[] = ['gemini', 'openai', 'anthropic', 'ide-assistant'];
+      const fallbackProv =
+        preferredOrder
+          .map((id) => cfg.providers.find((p) => p.id === id && p.available))
+          .find(Boolean) || cfg.providers.find((p) => p.available);
+      if (fallbackProv) {
+        const nextSettings: UserSettings = {
+          ...liveSettingsRef.current,
+          provider: fallbackProv.id,
+          model: fallbackProv.models[0]?.id || '',
+        };
+        liveSettingsRef.current = nextSettings;
+        setSettings(nextSettings);
+        setDraftSettings(nextSettings);
+      }
+    }
+  };
+
   useEffect(() => {
     fetchSlideCapabilities()
       .then((cap) => setSlideCapabilities(cap))
       .catch(() => {});
     refreshSlideJobs();
 
-    fetchAIConfig()
-      .then((cfg) => {
-        setProviders(cfg.providers);
-        setHasYouTubeApiKey(cfg.hasYouTubeApiKey);
-        const currentProv = cfg.providers.find((p) => p.id === liveSettingsRef.current.provider);
-        if (currentProv && !currentProv.available) {
-          const fallbackProv = cfg.providers.find((p) => p.available);
-          if (fallbackProv) {
-            const nextSettings: UserSettings = {
-              ...liveSettingsRef.current,
-              provider: fallbackProv.id,
-              model: fallbackProv.models[0]?.id || '',
-            };
-            liveSettingsRef.current = nextSettings;
-            setSettings(nextSettings);
-            setDraftSettings(nextSettings);
-          }
-        }
-      })
+    const rc = runtimeConfigRef.current;
+    const hasRuntime = Boolean(
+      rc.geminiApiKey?.trim() ||
+        rc.openaiApiKey?.trim() ||
+        rc.openaiBaseUrl?.trim() ||
+        rc.anthropicApiKey?.trim()
+    );
+
+    const loader = hasRuntime ? discoverModelsViaServer(rc, false) : fetchAIConfig();
+    loader
+      .then(applyDiscoveredConfig)
       .catch((err) => {
         console.warn('Could not load AI config:', err);
       });
@@ -363,12 +409,59 @@ export default function App() {
 
   const handleOpenSettings = () => {
     setDraftSettings(settings);
+    setDraftRuntimeConfig(runtimeConfig);
+    setCustomModelInput(settings.model || '');
     setIsSettingsOpen(true);
   };
 
+  const handleDiscoverModels = async (overrideRuntime?: RuntimeAIConfig) => {
+    setIsDiscoveringModels(true);
+    setErrorMsg(null);
+    try {
+      const cfgToUse = overrideRuntime ?? draftRuntimeConfig;
+      const res = await discoverModelsViaServer(cfgToUse, true);
+      setProviders(res.providers);
+      setHasYouTubeApiKey(res.hasYouTubeApiKey);
+      if (overrideRuntime) {
+        runtimeConfigRef.current = overrideRuntime;
+        setRuntimeConfig(overrideRuntime);
+      }
+      const activeProv = res.providers.find((p) => p.id === draftSettings.provider);
+      if (activeProv && activeProv.available && activeProv.models.length > 0) {
+        const modelKnown = activeProv.models.some((m) => m.id === draftSettings.model);
+        if (!modelKnown && !customModelInput.trim()) {
+          setDraftSettings((prev) => ({ ...prev, model: activeProv.models[0].id }));
+          setCustomModelInput(activeProv.models[0].id);
+        }
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to discover models.');
+    } finally {
+      setIsDiscoveringModels(false);
+    }
+  };
+
+  const handleQuickSwitchModel = (prov: AIEngineMode, mod: string) => {
+    const nextSettings: UserSettings = {
+      ...liveSettingsRef.current,
+      provider: prov,
+      model: mod,
+    };
+    liveSettingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    setDraftSettings(nextSettings);
+    if (prov === 'ide-assistant') {
+      setPlaylistCue('Switched to IDE Chat Assistant (Zero-Token Prompt Mode)');
+    } else {
+      setPlaylistCue(`Active AI Engine: ${prov} • ${mod}`);
+    }
+  };
+
   const handleSaveSettings = () => {
+    const resolvedModel = customModelInput.trim() || draftSettings.model;
     const normalized: UserSettings = {
       ...draftSettings,
+      model: resolvedModel,
       customVideoPrompt: draftSettings.customVideoPrompt.trim()
         ? draftSettings.customVideoPrompt
         : DEFAULT_VIDEO_SUMMARY_PROMPT,
@@ -377,8 +470,23 @@ export default function App() {
         : DEFAULT_MASTER_BLOG_PROMPT,
     };
 
+    const cleanedRuntime: RuntimeAIConfig = {
+      geminiApiKey: draftRuntimeConfig.geminiApiKey?.trim() || '',
+      openaiApiKey: draftRuntimeConfig.openaiApiKey?.trim() || '',
+      openaiBaseUrl: draftRuntimeConfig.openaiBaseUrl?.trim() || '',
+      anthropicApiKey: draftRuntimeConfig.anthropicApiKey?.trim() || '',
+    };
+
+    runtimeConfigRef.current = cleanedRuntime;
+    setRuntimeConfig(cleanedRuntime);
     liveSettingsRef.current = normalized;
     setSettings(normalized);
+    discoverModelsViaServer(cleanedRuntime, false)
+      .then((res) => {
+        setProviders(res.providers);
+        setHasYouTubeApiKey(res.hasYouTubeApiKey);
+      })
+      .catch(() => {});
     try {
       localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(normalized));
     } catch {
@@ -597,6 +705,7 @@ export default function App() {
       detailLevel: currentSettings.detailLevel,
       generalPrompt,
       videoCustomPrompt,
+      runtimeConfig: runtimeConfigRef.current,
       signal,
     });
 
@@ -640,13 +749,32 @@ export default function App() {
 
   const handleSummarizeOneVideo = async (video: VideoMetadata) => {
     if (isProcessing || singleVideoBusyId) return;
-    if (selectedProvider === 'ide-assistant') {
-      setReaderMode('ide-workbench');
-      return;
-    }
     setErrorMsg(null);
     setInfoMsg(null);
     setSingleVideoBusyId(video.videoId);
+
+    if (selectedProvider === 'ide-assistant') {
+      try {
+        setPlaylistCue(`Extracting transcript for IDE Chat: ${video.title}`);
+        const transcript = await fetchTranscriptForVideo(video);
+        setIdeBundles([{ video, transcript }]);
+        setReaderMode('ide-workbench');
+        setMobilePane('reader');
+        setPlaylistCue(`Extracted 1 video for IDE Chat Assistant`);
+        setInfoMsg(
+          `Extracted transcript & metadata for "${video.title}". Download Prompt 1 (.txt) to attach in AI Studio, Codex, or Antigravity.`
+        );
+      } catch (err: any) {
+        const msg = err?.message || 'Failed to extract transcript for IDE prompt';
+        setVideoErrors((prev) => ({ ...prev, [video.videoId]: msg }));
+        setVideoCues((prev) => ({ ...prev, [video.videoId]: `Error: ${msg}` }));
+        setErrorMsg(`Video "${video.title}" failed: ${msg}`);
+      } finally {
+        setSingleVideoBusyId(null);
+      }
+      return;
+    }
+
     try {
       const note = await summarizeSingleVideoItem(video);
       setState((prev) => {
@@ -942,6 +1070,7 @@ export default function App() {
                 videoIndex: nextBlogIndex,
                 totalVideos: liveSelected.length,
               },
+              runtimeConfig: runtimeConfigRef.current,
               signal,
             });
 
@@ -1010,6 +1139,7 @@ export default function App() {
             masterBlogPrompt: resolveMasterBlogPrompt(finalCfg),
             customBlogPrompt: customBlogPromptRef.current,
             existingMasterBlog: canReuseExistingBlog && newOnlyNotes.length > 0 ? workingBlog : undefined,
+            runtimeConfig: runtimeConfigRef.current,
             signal,
           });
 
@@ -1480,6 +1610,45 @@ export default function App() {
                 </button>
               )}
             </>
+          )}
+
+          {appMode === 'playlist' && providers.length > 0 && (
+            <select
+              value={`${settings.provider}::${settings.model}`}
+              onChange={(e) => {
+                const idx = e.target.value.indexOf('::');
+                if (idx === -1) return;
+                const prov = e.target.value.slice(0, idx) as AIEngineMode;
+                const mod = e.target.value.slice(idx + 2);
+                handleQuickSwitchModel(prov, mod);
+              }}
+              disabled={isProcessing || isCompilingBlog}
+              title="Switch active AI engine or model"
+              className="bg-panel border border-border hover:border-accent/60 text-white px-2.5 py-2 rounded-lg text-[11px] font-mono outline-none focus:border-accent max-w-[220px] cursor-pointer disabled:opacity-50"
+            >
+              {providers.map((prov) => (
+                <optgroup key={prov.id} label={prov.label} className="bg-panel text-text-dim">
+                  {prov.models.map((mod) => (
+                    <option
+                      key={`${prov.id}::${mod.id}`}
+                      value={`${prov.id}::${mod.id}`}
+                      disabled={!prov.available}
+                      className="bg-panel text-white"
+                    >
+                      {mod.label}
+                      {!prov.available ? ' (Configure in Settings)' : ''}
+                    </option>
+                  ))}
+                  {prov.id === settings.provider &&
+                    settings.model &&
+                    !prov.models.some((m) => m.id === settings.model) && (
+                      <option value={`${prov.id}::${settings.model}`} className="bg-panel text-white">
+                        {settings.model} (Custom)
+                      </option>
+                    )}
+                </optgroup>
+              ))}
+            </select>
           )}
 
           <button
@@ -2451,27 +2620,27 @@ export default function App() {
                             </>
                           )}
 
-                          {selectedProvider !== 'ide-assistant' && (
-                            <button
-                              type="button"
-                              onClick={() => handleSummarizeOneVideo(activeVideo)}
-                              disabled={isProcessing || singleVideoBusyId === activeVideo.videoId}
-                              className="bg-accent text-bg px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
-                            >
-                              {singleVideoBusyId === activeVideo.videoId ? (
-                                <Loader2 size={12} className="animate-spin" />
-                              ) : (
-                                <RefreshCw size={12} />
-                              )}
-                              {singleVideoBusyId === activeVideo.videoId
-                                ? 'Working...'
-                                : activeError
-                                ? 'Retry Video'
-                                : activeNote
-                                ? 'Re-summarize'
-                                : 'Summarize Video'}
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleSummarizeOneVideo(activeVideo)}
+                            disabled={isProcessing || singleVideoBusyId === activeVideo.videoId}
+                            className="bg-accent text-bg px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+                          >
+                            {singleVideoBusyId === activeVideo.videoId ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <RefreshCw size={12} />
+                            )}
+                            {singleVideoBusyId === activeVideo.videoId
+                              ? 'Working...'
+                              : selectedProvider === 'ide-assistant'
+                              ? 'Prepare IDE Prompt'
+                              : activeError
+                              ? 'Retry Video'
+                              : activeNote
+                              ? 'Re-summarize'
+                              : 'Summarize Video'}
+                          </button>
                         </div>
                       </div>
 
@@ -2725,9 +2894,16 @@ export default function App() {
                                   type="button"
                                   onClick={() => handleSummarizeOneVideo(activeVideo)}
                                   disabled={isProcessing || singleVideoBusyId === activeVideo.videoId}
-                                  className="bg-accent text-bg px-4 py-2 rounded-lg text-xs font-mono font-bold uppercase tracking-wider cursor-pointer disabled:opacity-40"
+                                  className="bg-accent text-bg px-4 py-2 rounded-lg text-xs font-mono font-bold uppercase tracking-wider cursor-pointer disabled:opacity-40 flex items-center gap-2"
                                 >
-                                  Summarize This Video
+                                  {singleVideoBusyId === activeVideo.videoId && (
+                                    <Loader2 size={13} className="animate-spin" />
+                                  )}
+                                  {singleVideoBusyId === activeVideo.videoId
+                                    ? 'Extracting...'
+                                    : selectedProvider === 'ide-assistant'
+                                    ? 'Prepare IDE Prompt'
+                                    : 'Summarize This Video'}
                                 </button>
                                 <button
                                   type="button"
@@ -3072,15 +3248,31 @@ export default function App() {
               </div>
 
               {/* AI Engine & Model */}
-              <div className="space-y-2">
-                <label className="text-xs font-mono uppercase tracking-wider text-accent block">
-                  AI Engine & Model
-                </label>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-mono uppercase tracking-wider text-accent">
+                    AI Engine & Model
+                  </label>
+                  <button
+                    type="button"
+                    disabled={isDiscoveringModels}
+                    onClick={() => handleDiscoverModels()}
+                    className="text-[11px] font-mono text-accent hover:underline flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw size={11} className={isDiscoveringModels ? 'animate-spin' : ''} />
+                    {isDiscoveringModels ? 'Discovering Models...' : 'Refresh / Discover Models'}
+                  </button>
+                </div>
+
                 <select
                   value={`${draftSettings.provider}::${draftSettings.model}`}
                   onChange={(e) => {
-                    const [prov, mod] = e.target.value.split('::') as [AIEngineMode, string];
+                    const idx = e.target.value.indexOf('::');
+                    if (idx === -1) return;
+                    const prov = e.target.value.slice(0, idx) as AIEngineMode;
+                    const mod = e.target.value.slice(idx + 2);
                     setDraftSettings((prev) => ({ ...prev, provider: prov, model: mod }));
+                    setCustomModelInput(mod);
                   }}
                   className="w-full bg-bg border border-border rounded-xl px-3.5 py-2.5 text-xs font-mono text-white outline-none focus:border-accent"
                 >
@@ -3094,21 +3286,166 @@ export default function App() {
                           className="bg-panel text-white"
                         >
                           {mod.label}
-                          {!prov.available ? ' (Not Configured in Server Env)' : ''}
+                          {!prov.available ? ' (Not Configured)' : ''}
                         </option>
                       ))}
+                      {prov.id === draftSettings.provider &&
+                        draftSettings.model &&
+                        !prov.models.some((m) => m.id === draftSettings.model) && (
+                          <option
+                            value={`${prov.id}::${draftSettings.model}`}
+                            className="bg-panel text-white"
+                          >
+                            {draftSettings.model} (Custom)
+                          </option>
+                        )}
                     </optgroup>
                   ))}
                 </select>
-                <p className="text-[11px] text-text-dim leading-relaxed">
-                  Switch between built-in Gemini models, server-configured providers, or zero-token IDE Chat Assistant mode.
-                  API keys are kept strictly on the server (<code className="text-text-main">.env</code> locally or host Secrets online) and are never entered or stored in the browser.
-                </p>
-                {providers.length > 0 && providers.every((p) => !p.available || p.id === 'ide-assistant') && (
-                  <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-3 text-[11px] text-amber-200 leading-relaxed">
-                    No server-side AI key is active right now. Add <code className="font-mono text-white">GEMINI_API_KEY</code> (or <code className="font-mono text-white">OPENAI_API_KEY</code> / <code className="font-mono text-white">ANTHROPIC_API_KEY</code>) to your server environment to enable automatic AI synthesis, or continue using zero-token <strong className="text-white">IDE Chat Assistant</strong> mode.
+
+                {/* Custom Model ID Override */}
+                {draftSettings.provider !== 'ide-assistant' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center">
+                    <label className="text-[11px] font-mono text-text-dim">
+                      Active Model ID (editable):
+                    </label>
+                    <input
+                      type="text"
+                      value={customModelInput}
+                      onChange={(e) => setCustomModelInput(e.target.value)}
+                      placeholder="e.g. gemini-2.5-pro, gpt-4.1, llama3.2, claude-sonnet-4-20250514"
+                      className="sm:col-span-2 bg-bg border border-border rounded-lg px-3 py-1.5 text-xs font-mono text-white outline-none focus:border-accent"
+                    />
                   </div>
                 )}
+
+                <p className="text-[11px] text-text-dim leading-relaxed">
+                  Switch smoothly between <strong className="text-white">Google Gemini / AI Studio</strong>,{' '}
+                  <strong className="text-white">OpenAI / OpenRouter / Ollama</strong>,{' '}
+                  <strong className="text-white">Anthropic Claude</strong>,{' '}
+                  <strong className="text-white">Local IDE CLIs</strong> (Antigravity, Codex, Claude Code, Gemini CLI), or zero-token{' '}
+                  <strong className="text-white">IDE Chat Assistant</strong> prompts.
+                </p>
+
+                {/* Collapsible Runtime API Keys & Custom OpenAI-Compatible Endpoint */}
+                <div className="border border-border rounded-xl bg-bg/60 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowRuntimeKeys((prev) => !prev)}
+                    className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-mono text-text-main hover:bg-white/[0.03] cursor-pointer"
+                  >
+                    <span>
+                      Optional Runtime API Keys & Custom Endpoint (Browser-Local • Google AI Studio / Ollama / BYOK)
+                    </span>
+                    <span className="text-accent text-[10px]">
+                      {showRuntimeKeys ? 'Hide' : 'Configure'}
+                    </span>
+                  </button>
+
+                  {showRuntimeKeys && (
+                    <div className="p-3.5 pt-2 border-t border-border/70 space-y-3">
+                      <p className="text-[10px] text-text-dim leading-relaxed">
+                        Leave blank to use server <code className="text-white">.env</code> / Secrets. Values entered here stay in your browser&apos;s <code className="text-white">localStorage</code> and are only used for your requests.
+                      </p>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-mono uppercase text-text-dim block">
+                            Gemini / Google AI Studio Key
+                          </label>
+                          <input
+                            type="password"
+                            value={draftRuntimeConfig.geminiApiKey || ''}
+                            onChange={(e) =>
+                              setDraftRuntimeConfig((prev) => ({
+                                ...prev,
+                                geminiApiKey: e.target.value,
+                              }))
+                            }
+                            placeholder="AIza..."
+                            className="w-full bg-panel border border-border rounded-lg px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-accent"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-mono uppercase text-text-dim block">
+                            Anthropic API Key
+                          </label>
+                          <input
+                            type="password"
+                            value={draftRuntimeConfig.anthropicApiKey || ''}
+                            onChange={(e) =>
+                              setDraftRuntimeConfig((prev) => ({
+                                ...prev,
+                                anthropicApiKey: e.target.value,
+                              }))
+                            }
+                            placeholder="sk-ant-..."
+                            className="w-full bg-panel border border-border rounded-lg px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-accent"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-mono uppercase text-text-dim block">
+                            OpenAI / Compatible API Key
+                          </label>
+                          <input
+                            type="password"
+                            value={draftRuntimeConfig.openaiApiKey || ''}
+                            onChange={(e) =>
+                              setDraftRuntimeConfig((prev) => ({
+                                ...prev,
+                                openaiApiKey: e.target.value,
+                              }))
+                            }
+                            placeholder="sk-... (optional for local Ollama)"
+                            className="w-full bg-panel border border-border rounded-lg px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-accent"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="text-[10px] font-mono uppercase text-text-dim block">
+                            OpenAI-Compatible Base URL
+                          </label>
+                          <input
+                            type="text"
+                            value={draftRuntimeConfig.openaiBaseUrl || ''}
+                            onChange={(e) =>
+                              setDraftRuntimeConfig((prev) => ({
+                                ...prev,
+                                openaiBaseUrl: e.target.value,
+                              }))
+                            }
+                            placeholder="http://127.0.0.1:11434/v1 or https://openrouter.ai/api/v1"
+                            className="w-full bg-panel border border-border rounded-lg px-2.5 py-1.5 text-xs font-mono text-white outline-none focus:border-accent"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const cleared = {};
+                            setDraftRuntimeConfig(cleared);
+                            handleDiscoverModels(cleared);
+                          }}
+                          className="text-[11px] font-mono text-text-dim hover:text-red-300 cursor-pointer"
+                        >
+                          Clear Keys
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isDiscoveringModels}
+                          onClick={() => handleDiscoverModels(draftRuntimeConfig)}
+                          className="bg-accent/15 hover:bg-accent/25 border border-accent/40 text-accent px-3 py-1.5 rounded-lg text-[11px] font-mono font-bold cursor-pointer disabled:opacity-40"
+                        >
+                          {isDiscoveringModels ? 'Probing...' : 'Apply & Discover Models'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* Summary Detail Level */}

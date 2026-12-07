@@ -7,17 +7,21 @@ import { getSubtitles } from "youtube-captions-scraper";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import { createSlidesRouter } from "./server/slidesRoutes";
+import {
+  buildDynamicAIConfig,
+  callAnthropicJson,
+  callLocalCliJson,
+  callOpenAIJson,
+  generateGeminiResilient,
+  getConfiguredSecret,
+  getGeminiClient,
+  safeParseJson,
+} from "./server/aiProviders";
 
 dotenv.config();
 
 const YOUTUBE_PLAYLIST_ID_RE = /^[A-Za-z0-9_-]{8,100}$/;
 const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,20}$/;
-
-function getConfiguredSecret(name: string): string {
-  const val = (process.env[name] || "").trim();
-  if (!val || /^YOUR_|^MY_|^REPLACE_/i.test(val)) return "";
-  return val;
-}
 
 function createRateLimiter(options: { windowMs: number; max: number; label: string }) {
   const buckets = new Map<string, { count: number; resetAt: number }>();
@@ -377,21 +381,37 @@ function parseDurationTextToSeconds(text: string): number {
 }
 
 async function scrapePlaylistFallback(playlistId: string) {
-  const resp = await fetch(`https://www.youtube.com/playlist?list=${playlistId}&hl=en`, {
-    headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-      "Accept-Language": "en-US,en;q=0.9",
-      "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+471;",
-    },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch playlist page (status ${resp.status})`);
+  let html = "";
+  let initialData: any = null;
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const resp = await fetch(`https://www.youtube.com/playlist?list=${playlistId}&hl=en`, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9",
+          "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+471;",
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch playlist page (status ${resp.status})`);
+      }
+      html = await resp.text();
+      initialData = extractBalancedJson(html, "var ytInitialData =") || extractBalancedJson(html, "ytInitialData =");
+      if (initialData) break;
+      throw new Error("Could not parse YouTube playlist metadata without YouTube API key");
+    } catch (err: any) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    }
   }
-  const html = await resp.text();
-  const initialData = extractBalancedJson(html, "var ytInitialData =") || extractBalancedJson(html, "ytInitialData =");
+
   if (!initialData) {
-    throw new Error("Could not parse YouTube playlist metadata without YouTube API key");
+    throw lastError || new Error("Could not parse YouTube playlist metadata without YouTube API key");
   }
 
   const playlistTitle =
@@ -499,131 +519,7 @@ async function scrapePlaylistFallback(playlistId: string) {
   return { playlistTitle, source: "html-fallback", videos };
 }
 
-// --- AI Client Helpers ---
-
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = getConfiguredSecret("GEMINI_API_KEY");
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured in server environment (.env or host Secrets).");
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-      timeout: 120000,
-    },
-  });
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
-    }, ms);
-    promise
-      .then((val) => {
-        clearTimeout(timer);
-        resolve(val);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-  });
-}
-
-function safeParseJson(raw: string): any {
-  const trimmed = (raw || "")
-    .trim()
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/```$/i, "")
-    .trim();
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const firstBrace = trimmed.indexOf("{");
-    const lastBrace = trimmed.lastIndexOf("}");
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-    }
-    throw new Error("AI response was not valid JSON.");
-  }
-}
-
-const modelCooldownUntil: Record<string, number> = {};
-
-async function generateGeminiResilient(
-  ai: GoogleGenAI,
-  preferredModel: string,
-  contents: any,
-  config: any,
-  timeoutMs: number = 65000
-): Promise<{ text: string; modelUsed: string }> {
-  const baseOrder =
-    preferredModel === "gemini-3.1-flash-lite"
-      ? ["gemini-3.1-flash-lite", "gemini-4-hydrogen"]
-      : ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
-
-  const now = Date.now();
-  const activeFirst = baseOrder.filter((m) => (modelCooldownUntil[m] || 0) <= now);
-  const cooledDown = baseOrder.filter((m) => (modelCooldownUntil[m] || 0) > now);
-  const candidates = [...activeFirst, ...cooledDown];
-
-  let lastError: any = null;
-
-  for (const modelName of candidates) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const resp = await withTimeout(
-          ai.models.generateContent({
-            model: modelName,
-            contents,
-            config,
-          }),
-          timeoutMs,
-          `Gemini (${modelName})`
-        );
-        const text = resp.text || "";
-        if (!text.trim()) {
-          throw new Error(`Model ${modelName} returned empty output.`);
-        }
-        return { text, modelUsed: modelName };
-      } catch (err: any) {
-        lastError = err;
-        const status = err?.status || err?.code;
-        const msg = String(err?.message || "");
-        const isRateLimit = status === 429 || msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED");
-        const isUnavailableOrTimeout =
-          status === 503 ||
-          msg.includes("503") ||
-          msg.includes("UNAVAILABLE") ||
-          msg.includes("high demand") ||
-          msg.includes("timed out") ||
-          msg.includes("timeout") ||
-          msg.includes("ETIMEDOUT");
-
-        console.warn(`Gemini call failed (${modelName}, attempt ${attempt + 1}):`, status, msg.slice(0, 180));
-
-        if (isRateLimit && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 2200));
-          continue;
-        }
-        if (isUnavailableOrTimeout) {
-          modelCooldownUntil[modelName] = Date.now() + 180_000;
-          break; // Immediately move to fallback model
-        }
-        if (!isRateLimit) {
-          throw err;
-        }
-      }
-    }
-  }
-
-  throw lastError || new Error("All Gemini model attempts failed.");
-}
+// --- Gemini YouTube Transcription Fallback ---
 
 async function transcribeYouTubeRange(
   ai: GoogleGenAI,
@@ -740,59 +636,6 @@ async function extractTranscriptViaGeminiYouTube(
     console.warn(`Chunked Gemini YouTube fallback failed for ${videoId}:`, err?.message || err);
     return null;
   }
-}
-
-async function callOpenAIJson(model: string, systemInstruction: string, userPrompt: string): Promise<any> {
-  const apiKey = getConfiguredSecret("OPENAI_API_KEY");
-  if (!apiKey) throw new Error("OPENAI_API_KEY is not configured on the server.");
-  const resp = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: model || "gpt-4o-mini",
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: systemInstruction },
-        { role: "user", content: userPrompt },
-      ],
-    }),
-    signal: AbortSignal.timeout(90000),
-  });
-  const data = await resp.json();
-  if (!resp.ok) {
-    throw new Error(data?.error?.message || `OpenAI API error (${resp.status})`);
-  }
-  return JSON.parse(data.choices?.[0]?.message?.content || "{}");
-}
-
-async function callAnthropicJson(model: string, systemInstruction: string, userPrompt: string): Promise<any> {
-  const apiKey = getConfiguredSecret("ANTHROPIC_API_KEY");
-  if (!apiKey) throw new Error("ANTHROPIC_API_KEY is not configured on the server.");
-  const resp = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: model || "claude-3-5-sonnet-latest",
-      max_tokens: 8192,
-      system: systemInstruction + "\n\nReturn ONLY raw valid JSON matching the schema without markdown fences.",
-      messages: [{ role: "user", content: userPrompt }],
-    }),
-    signal: AbortSignal.timeout(90000),
-  });
-  const data = await resp.json();
-  if (!resp.ok) {
-    throw new Error(data?.error?.message || `Anthropic API error (${resp.status})`);
-  }
-  const raw = data.content?.[0]?.text || "{}";
-  const cleaned = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-  return JSON.parse(cleaned);
 }
 
 // --- Express App ---
@@ -1185,77 +1028,51 @@ async function startServer() {
     });
   });
 
-  // 3. API Route: Available AI Providers & Models (never exposes keys)
-  app.get("/api/ai/config", readApiLimiter, (_req, res) => {
-    const hasGemini = Boolean(getConfiguredSecret("GEMINI_API_KEY"));
-    const hasOpenAI = Boolean(getConfiguredSecret("OPENAI_API_KEY"));
-    const hasAnthropic = Boolean(getConfiguredSecret("ANTHROPIC_API_KEY"));
-
-    const providers = [
-      {
-        id: "gemini",
-        label: "Gemini (Built-in Default)",
-        description: hasGemini
-          ? "Runs via server-configured Gemini API key."
-          : "Requires GEMINI_API_KEY set in server environment (.env or host Secrets).",
-        available: hasGemini,
-        models: [
-          {
-            id: "gemini-4-hydrogen",
-            label: "Gemini 4 Hydrogen (Recommended)",
-            description: "Fast, accurate synthesis & structured summarization.",
-          },
-          {
-            id: "gemini-3.1-flash-lite",
-            label: "Gemini 3.1 Flash Lite",
-            description: "Ultra-fast, lightweight model for large playlists.",
-          },
-        ],
-      },
-      {
-        id: "openai",
-        label: "OpenAI (Server Configured)",
-        description: hasOpenAI
-          ? "Uses OPENAI_API_KEY configured on the server."
-          : "Requires OPENAI_API_KEY set in server environment.",
-        available: hasOpenAI,
-        models: [
-          { id: "gpt-4o-mini", label: "GPT-4o Mini", description: "Fast & cost-efficient." },
-          { id: "gpt-4o", label: "GPT-4o", description: "High-depth synthesis." },
-        ],
-      },
-      {
-        id: "anthropic",
-        label: "Anthropic Claude (Server Configured)",
-        description: hasAnthropic
-          ? "Uses ANTHROPIC_API_KEY configured on the server."
-          : "Requires ANTHROPIC_API_KEY set in server environment.",
-        available: hasAnthropic,
-        models: [
-          { id: "claude-3-5-sonnet-latest", label: "Claude 3.5 Sonnet", description: "Detailed editorial prose." },
-          { id: "claude-3-5-haiku-latest", label: "Claude 3.5 Haiku", description: "Fast summarization." },
-        ],
-      },
-      {
-        id: "ide-assistant",
-        label: "IDE Chat Assistant (Zero-Token Mode)",
-        description: "Copy ready-made prompts for Gemini in AI Studio, Codex, or Antigravity chat and paste back results.",
-        available: true,
-        models: [
-          {
-            id: "ide-chat",
-            label: "AI Studio / Codex / Antigravity Chat",
-            description: "Uses your own IDE AI assistant directly without API calls.",
-          },
-        ],
-      },
-    ];
-
-    res.json({
-      hasYouTubeApiKey: Boolean(getConfiguredSecret("YOUTUBE_API_KEY")),
-      providers,
-    });
+  // 3. API Route: Dynamic AI Providers & Models (never exposes server keys)
+  app.get("/api/ai/config", readApiLimiter, async (req, res) => {
+    try {
+      const cfg = await buildDynamicAIConfig(undefined, req.query.refresh === "1");
+      return res.json(cfg);
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || "Failed to load AI configuration" });
+    }
   });
+
+  app.post("/api/ai/discover-models", readApiLimiter, async (req, res) => {
+    try {
+      const { runtimeConfig, refresh = false } = req.body || {};
+      const cfg = await buildDynamicAIConfig(runtimeConfig, Boolean(refresh));
+      return res.json(cfg);
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || "Failed to discover AI models" });
+    }
+  });
+
+  async function runExternalJsonProvider(
+    provider: string,
+    model: string,
+    systemInstruction: string,
+    prompt: string,
+    runtimeConfig?: any
+  ): Promise<{ parsed: any; modelUsed: string } | null> {
+    if (provider === "openai") {
+      const parsed = await callOpenAIJson(model, systemInstruction, prompt, {
+        apiKey: runtimeConfig?.openaiApiKey,
+        baseUrl: runtimeConfig?.openaiBaseUrl,
+      });
+      return { parsed, modelUsed: model };
+    }
+    if (provider === "anthropic") {
+      const parsed = await callAnthropicJson(model, systemInstruction, prompt, {
+        apiKey: runtimeConfig?.anthropicApiKey,
+      });
+      return { parsed, modelUsed: model };
+    }
+    if (provider === "local-cli") {
+      return await callLocalCliJson(model, systemInstruction, prompt);
+    }
+    return null;
+  }
 
   // 4. API Route: Single-Video Detailed Summary (Concise yet complete & explanatory)
   app.post("/api/ai/summarize-video", aiApiLimiter, async (req, res) => {
@@ -1269,6 +1086,7 @@ async function startServer() {
         detailLevel = "concise",
         generalPrompt,
         videoCustomPrompt,
+        runtimeConfig,
       } = req.body;
       if (!video || !video.title) {
         return res.status(400).json({ error: "Missing video metadata" });
@@ -1334,20 +1152,36 @@ ${cappedTranscript}${
 
 Generate the complete, well-structured, concise yet explanatory JSON summary covering everything in this video.`;
 
-      if (provider === "openai") {
-        const parsed = await callOpenAIJson(model, systemInstruction, userPrompt);
-        return res.json({ ...parsed, modelUsed: model });
-      }
-      if (provider === "anthropic") {
-        const parsed = await callAnthropicJson(model, systemInstruction, userPrompt);
-        return res.json({ ...parsed, modelUsed: model });
+      const schemaPromptSuffix = `
+
+Return ONLY valid JSON matching this exact object schema:
+{
+  "summary": "Well-structured Markdown notes starting with a brief Overview, followed by ### headings, bold lead-in bullets, numbered workflows, and caveats.",
+  "mainTheme": "1-sentence core thesis",
+  "keyClaims": ["Claim 1", "Claim 2"],
+  "keyTakeaways": ["Takeaway 1", "Takeaway 2"],
+  "topicsCovered": ["Topic A", "Topic B"],
+  "contribution": "1-2 sentence synthesis of unique value"
+}`;
+
+      const externalResult = await runExternalJsonProvider(
+        provider,
+        model,
+        systemInstruction,
+        userPrompt + schemaPromptSuffix,
+        runtimeConfig
+      );
+      if (externalResult) {
+        if (!externalResult.parsed?.summary) {
+          return res.status(502).json({ error: "Model returned an empty video summary." });
+        }
+        return res.json({ ...externalResult.parsed, modelUsed: externalResult.modelUsed });
       }
 
-      // Default: Gemini server-side SDK with resilient retry/fallback
-      const ai = getGeminiClient();
-      const allowedGeminiModel = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"].includes(model)
-        ? model
-        : "gemini-4-hydrogen";
+      // Default: Gemini SDK (accepts any selected or custom Gemini model ID)
+      const ai = getGeminiClient(runtimeConfig?.geminiApiKey);
+      const requestedGeminiModel =
+        typeof model === "string" && model.trim() ? model.trim() : "gemini-4-hydrogen";
 
       const summarySchemaConfig = {
         systemInstruction,
@@ -1391,7 +1225,7 @@ Generate the complete, well-structured, concise yet explanatory JSON summary cov
       let result: { text: string; modelUsed: string };
 
       if (rawContext) {
-        result = await generateGeminiResilient(ai, allowedGeminiModel, userPrompt, summarySchemaConfig, 85000);
+        result = await generateGeminiResilient(ai, requestedGeminiModel, userPrompt, summarySchemaConfig, 85000);
       } else {
         const ytPart: any = {
           fileData: { fileUri: `https://www.youtube.com/watch?v=${video.videoId}` },
@@ -1402,7 +1236,7 @@ Generate the complete, well-structured, concise yet explanatory JSON summary cov
         try {
           result = await generateGeminiResilient(
             ai,
-            allowedGeminiModel,
+            requestedGeminiModel,
             [ytPart, { text: userPrompt }],
             summarySchemaConfig,
             90000
@@ -1413,7 +1247,7 @@ Generate the complete, well-structured, concise yet explanatory JSON summary cov
             throw fileErr;
           }
           console.warn(`Direct YouTube fileData failed for ${video.videoId}, falling back to metadata summary:`, errMsg.slice(0, 150));
-          result = await generateGeminiResilient(ai, allowedGeminiModel, userPrompt, summarySchemaConfig, 65000);
+          result = await generateGeminiResilient(ai, requestedGeminiModel, userPrompt, summarySchemaConfig, 65000);
         }
       }
 
@@ -1444,6 +1278,7 @@ Generate the complete, well-structured, concise yet explanatory JSON summary cov
         customBlogPrompt,
         existingMasterBlog,
         incrementalVideo,
+        runtimeConfig,
       } = req.body;
 
       const isIncremental = Boolean(incrementalVideo && incrementalVideo.summary);
@@ -1575,23 +1410,36 @@ ${formattedSummaries}${
 Compile the comprehensive, rearranged, and rewritten Master Blog and thematic topic clusters now.`;
       }
 
-      if (provider === "openai") {
-        const parsed = await callOpenAIJson(model, systemInstruction, userPrompt);
-        return res.json({ ...parsed, modelUsed: model });
-      }
-      if (provider === "anthropic") {
-        const parsed = await callAnthropicJson(model, systemInstruction, userPrompt);
-        return res.json({ ...parsed, modelUsed: model });
+      const blogSchemaPromptSuffix = `
+
+Return ONLY valid JSON matching this exact object schema:
+{
+  "masterBlog": "Complete, deeply detailed Markdown Master Blog starting with an # H1 title",
+  "topicClusters": [{"theme": "Theme", "description": "Description", "videoIds": ["id1"]}],
+  "synthesisOverview": "1-2 sentence overview of synthesis"
+}`;
+
+      const externalResult = await runExternalJsonProvider(
+        provider,
+        model,
+        systemInstruction,
+        userPrompt + blogSchemaPromptSuffix,
+        runtimeConfig
+      );
+      if (externalResult) {
+        if (!externalResult.parsed?.masterBlog) {
+          return res.status(502).json({ error: "Model returned an empty Master Blog." });
+        }
+        return res.json({ ...externalResult.parsed, modelUsed: externalResult.modelUsed });
       }
 
-      const ai = getGeminiClient();
-      const allowedGeminiModel = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"].includes(model)
-        ? model
-        : "gemini-4-hydrogen";
+      const ai = getGeminiClient(runtimeConfig?.geminiApiKey);
+      const requestedGeminiModel =
+        typeof model === "string" && model.trim() ? model.trim() : "gemini-4-hydrogen";
 
       const { text: responseText, modelUsed } = await generateGeminiResilient(
         ai,
-        allowedGeminiModel,
+        requestedGeminiModel,
         userPrompt,
         {
           systemInstruction,
