@@ -103,6 +103,37 @@ export interface AIProviderOption {
 }
 
 export type AppMode = 'playlist' | 'slides-studio';
+export type ReaderMode = 'video' | 'master-blog' | 'ide-workbench';
+export type VideoSubTab = 'summary' | 'transcript' | 'slides' | 'notes' | 'details';
+
+export interface SynthJobState {
+  id: string;
+  status: 'running' | 'completed' | 'stopped' | 'error';
+  mode: 'ai' | 'ide-extract';
+  playlistKey: string;
+  playlistTitle: string;
+  phase: '' | 'subtitles' | 'summarizing' | 'compiling-blog' | 'done';
+  current: number;
+  total: number;
+  statusText: string;
+  activeVideoId: string;
+  playlistCue: string;
+  errorMsg: string | null;
+  infoMsg: string | null;
+  compileMasterBlogAfter: boolean;
+  stayOnMasterBlog: boolean;
+  completedTranscripts: Record<string, TranscriptPayload>;
+  completedNotes: Record<string, ResearchNote>;
+  enrichedVideos: Record<string, Partial<VideoMetadata>>;
+  ideBundles: { video: VideoMetadata; transcript: TranscriptPayload }[];
+  currentBlog: string;
+  blogVideoIds: string[];
+  topicClusters: TopicCluster[];
+  videoErrors: Record<string, string>;
+  videoCues: Record<string, string>;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface SlideCropSettings {
   enabled: boolean;

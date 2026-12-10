@@ -7,9 +7,11 @@ import { getSubtitles } from "youtube-captions-scraper";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import { createSlidesRouter } from "./server/slidesRoutes";
+import { createSynthJobsRouter } from "./server/synthJobs";
 import {
   buildDynamicAIConfig,
   callAnthropicJson,
+  callExternalProviderText,
   callLocalCliJson,
   callOpenAIJson,
   generateGeminiResilient,
@@ -304,7 +306,7 @@ async function fetchCaptionSegmentsFromUrl(baseUrl: string, translateToEn: boole
   return segments;
 }
 
-async function fetchInnertubePlayer(videoId: string): Promise<any | null> {
+async function fetchInnertubePlayer(videoId: string, allowWithoutCaptions = false): Promise<any | null> {
   const clients = [
     {
       clientName: "ANDROID",
@@ -342,6 +344,9 @@ async function fetchInnertubePlayer(videoId: string): Promise<any | null> {
       if (!resp.ok) continue;
       const data = await resp.json();
       if (data?.captions?.playerCaptionsTracklistRenderer?.captionTracks?.length) {
+        return data;
+      }
+      if (allowWithoutCaptions && data?.videoDetails?.videoId) {
         return data;
       }
       if (data?.playabilityStatus?.status === "LOGIN_REQUIRED") {
@@ -517,6 +522,128 @@ async function scrapePlaylistFallback(playlistId: string) {
   }
 
   return { playlistTitle, source: "html-fallback", videos };
+}
+
+async function fetchSingleVideoMetadata(videoId: string) {
+  const apiKey = getConfiguredSecret("YOUTUBE_API_KEY");
+  if (apiKey) {
+    try {
+      const youtube = google.youtube({ version: "v3", auth: apiKey });
+      const vResp: any = await youtube.videos.list({
+        id: [videoId],
+        part: ["snippet", "contentDetails", "statistics"],
+      });
+      const v = vResp.data.items?.[0];
+      if (v) {
+        const snippet = v.snippet || {};
+        const fullDescription = snippet.description || "";
+        const { formatted, seconds } = parseIsoDuration(v.contentDetails?.duration);
+        const thumbs = snippet.thumbnails || {};
+        const thumbnail =
+          thumbs.maxres?.url ||
+          thumbs.high?.url ||
+          thumbs.medium?.url ||
+          thumbs.default?.url ||
+          `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+        const video = {
+          videoId,
+          title: snippet.title || `YouTube Video (${videoId})`,
+          description: fullDescription,
+          channelTitle: snippet.channelTitle || "Unknown Channel",
+          thumbnail,
+          publishedAt: snippet.publishedAt,
+          duration: formatted,
+          durationSeconds: seconds,
+          hasCaptions: v.contentDetails?.caption === "true",
+          tags: snippet.tags || [],
+          viewCount: v.statistics?.viewCount,
+          likeCount: v.statistics?.likeCount,
+          defaultLanguage: snippet.defaultAudioLanguage || snippet.defaultLanguage,
+          chapters: parseChaptersFromDescription(fullDescription),
+        };
+        return {
+          playlistTitle: video.title,
+          source: "youtube-data-api",
+          isSingleVideo: true,
+          videos: [video],
+        };
+      }
+    } catch (apiErr: any) {
+      console.warn("YouTube Data API single-video lookup failed, using fallback:", apiErr?.message || apiErr);
+    }
+  }
+
+  let vd: any = null;
+  let hasCaptions: boolean | undefined = undefined;
+
+  const innertube = await fetchInnertubePlayer(videoId, true);
+  if (innertube && !innertube.__botBlocked) {
+    vd = innertube.videoDetails || null;
+    const tracks = innertube?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+    if (Array.isArray(tracks) && tracks.length > 0) hasCaptions = true;
+  }
+
+  if (!vd) {
+    const watchPlayer = await fetchWatchPagePlayer(videoId);
+    if (watchPlayer?.videoDetails) {
+      vd = watchPlayer.videoDetails;
+      const tracks = watchPlayer?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+      if (Array.isArray(tracks) && tracks.length > 0) hasCaptions = true;
+    }
+  }
+
+  let oembedTitle = "";
+  let oembedAuthor = "";
+  let oembedThumb = "";
+  if (!vd || !vd.title) {
+    try {
+      const oeResp = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+        { signal: AbortSignal.timeout(8000) }
+      );
+      if (oeResp.ok) {
+        const oe = await oeResp.json();
+        oembedTitle = oe?.title || "";
+        oembedAuthor = oe?.author_name || "";
+        oembedThumb = oe?.thumbnail_url || "";
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  if (!vd && !oembedTitle) {
+    throw new Error("Could not load YouTube video metadata. Check that the video is public or configure YOUTUBE_API_KEY.");
+  }
+
+  const description = vd?.shortDescription || "";
+  const durationSeconds = parseInt(vd?.lengthSeconds || "0", 10) || 0;
+  const thumbs = vd?.thumbnail?.thumbnails || [];
+  const thumbnail =
+    thumbs[thumbs.length - 1]?.url ||
+    oembedThumb ||
+    `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+
+  const video = {
+    videoId,
+    title: vd?.title || oembedTitle || `YouTube Video (${videoId})`,
+    description,
+    channelTitle: vd?.author || oembedAuthor || "Unknown Channel",
+    thumbnail,
+    duration: durationSeconds > 0 ? formatSeconds(durationSeconds) : "",
+    durationSeconds,
+    hasCaptions,
+    tags: Array.isArray(vd?.keywords) ? vd.keywords : [],
+    viewCount: vd?.viewCount,
+    chapters: parseChaptersFromDescription(description),
+  };
+
+  return {
+    playlistTitle: video.title,
+    source: "single-video-fallback",
+    isSingleVideo: true,
+    videos: [video],
+  };
 }
 
 // --- Gemini YouTube Transcription Fallback ---
@@ -814,14 +941,25 @@ async function startServer() {
     }
   });
 
-  // 2. API Route: Multi-Tier Subtitle & Video Detail Extractor
-  app.get("/api/transcript/:videoId", readApiLimiter, async (req, res) => {
+  // 1b. API Route: Fetch Single YouTube Video Metadata (matching playlist response shape)
+  app.get("/api/video/:videoId", readApiLimiter, async (req, res) => {
     const { videoId } = req.params;
     if (!YOUTUBE_VIDEO_ID_RE.test(videoId)) {
       return res.status(400).json({ error: "Invalid YouTube video ID format." });
     }
-    const queryDuration = parseInt(String(req.query.durationSeconds || "0"), 10) || 0;
-    let durationSeconds = queryDuration;
+    try {
+      const result = await fetchSingleVideoMetadata(videoId);
+      return res.json(result);
+    } catch (err: any) {
+      return res.status(500).json({
+        error: err?.message || "Failed to load video metadata.",
+      });
+    }
+  });
+
+  // 2. Shared Core & API Route: Multi-Tier Subtitle & Video Detail Extractor
+  async function extractTranscriptCore(videoId: string, queryDuration: number = 0) {
+    let durationSeconds = queryDuration || 0;
     let enrichedDescription = "";
     let enrichedTags: string[] = [];
     let enrichedDuration = durationSeconds ? formatSeconds(durationSeconds) : "";
@@ -889,7 +1027,7 @@ async function startServer() {
           if (segments.length > 0) {
             const cleaned = buildCleanTranscript(segments);
             if (cleaned.wordCount > 5) {
-              return res.json({
+              return {
                 ...cleaned,
                 language: picked.translateToEn ? `${picked.track.languageCode}->en` : picked.track.languageCode || "en",
                 isAutoGenerated: picked.track.kind === "asr",
@@ -899,7 +1037,7 @@ async function startServer() {
                 description: enrichedDescription,
                 tags: enrichedTags,
                 duration: enrichedDuration,
-              });
+              };
             }
           }
         }
@@ -921,7 +1059,7 @@ async function startServer() {
             if (segments.length > 0) {
               const cleaned = buildCleanTranscript(segments);
               if (cleaned.wordCount > 5) {
-                return res.json({
+                return {
                   ...cleaned,
                   language: picked.translateToEn ? `${picked.track.languageCode}->en` : picked.track.languageCode || "en",
                   isAutoGenerated: picked.track.kind === "asr",
@@ -931,7 +1069,7 @@ async function startServer() {
                   description: enrichedDescription,
                   tags: enrichedTags,
                   duration: enrichedDuration,
-                });
+                };
               }
             }
           }
@@ -948,7 +1086,7 @@ async function startServer() {
             transcript.map((t: any) => ({ start: (t.offset || 0) / 1000, text: t.text }))
           );
           if (cleaned.wordCount > 5) {
-            return res.json({
+            return {
               ...cleaned,
               language: "en",
               isAutoGenerated: undefined,
@@ -958,7 +1096,7 @@ async function startServer() {
               description: enrichedDescription,
               tags: enrichedTags,
               duration: enrichedDuration,
-            });
+            };
           }
         }
       } catch {
@@ -974,7 +1112,7 @@ async function startServer() {
               captions.map((c: any) => ({ start: parseFloat(c.start) || 0, text: c.text }))
             );
             if (cleaned.wordCount > 5) {
-              return res.json({
+              return {
                 ...cleaned,
                 language: lang,
                 isAutoGenerated: lang === "a.en",
@@ -984,7 +1122,7 @@ async function startServer() {
                 description: enrichedDescription,
                 tags: enrichedTags,
                 duration: enrichedDuration,
-              });
+              };
             }
           }
         } catch {
@@ -996,7 +1134,7 @@ async function startServer() {
     // Tier 5: Gemini Multimodal YouTube URL Transcription Fallback (supports chunking for long videos!)
     const geminiTranscript = await extractTranscriptViaGeminiYouTube(videoId, durationSeconds);
     if (geminiTranscript) {
-      return res.json({
+      return {
         text: geminiTranscript.text,
         formattedWithTimestamps: geminiTranscript.formattedWithTimestamps,
         language: "en",
@@ -1008,11 +1146,11 @@ async function startServer() {
         description: enrichedDescription,
         tags: enrichedTags,
         duration: enrichedDuration,
-      });
+      };
     }
 
     // Return metadata-only fallback cleanly without 404 crash
-    return res.json({
+    return {
       text: "",
       formattedWithTimestamps: "",
       language: "none",
@@ -1025,7 +1163,17 @@ async function startServer() {
       tags: enrichedTags,
       duration: enrichedDuration,
       error: "Subtitles unavailable for this video; using full YouTube description & chapter metadata.",
-    });
+    };
+  }
+
+  app.get("/api/transcript/:videoId", readApiLimiter, async (req, res) => {
+    const { videoId } = req.params;
+    if (!YOUTUBE_VIDEO_ID_RE.test(videoId)) {
+      return res.status(400).json({ error: "Invalid YouTube video ID format." });
+    }
+    const queryDuration = parseInt(String(req.query.durationSeconds || "0"), 10) || 0;
+    const payload = await extractTranscriptCore(videoId, queryDuration);
+    return res.json(payload);
   });
 
   // 3. API Route: Dynamic AI Providers & Models (never exposes server keys)
@@ -1053,86 +1201,93 @@ async function startServer() {
     model: string,
     systemInstruction: string,
     prompt: string,
-    runtimeConfig?: any
+    runtimeConfig?: any,
+    signal?: AbortSignal
   ): Promise<{ parsed: any; modelUsed: string } | null> {
     if (provider === "openai") {
       const parsed = await callOpenAIJson(model, systemInstruction, prompt, {
         apiKey: runtimeConfig?.openaiApiKey,
         baseUrl: runtimeConfig?.openaiBaseUrl,
+        signal,
       });
       return { parsed, modelUsed: model };
     }
     if (provider === "anthropic") {
       const parsed = await callAnthropicJson(model, systemInstruction, prompt, {
         apiKey: runtimeConfig?.anthropicApiKey,
+        signal,
       });
       return { parsed, modelUsed: model };
     }
     if (provider === "local-cli") {
-      return await callLocalCliJson(model, systemInstruction, prompt);
+      return await callLocalCliJson(model, systemInstruction, prompt, signal);
     }
     return null;
   }
 
-  // 4. API Route: Single-Video Detailed Summary (Concise yet complete & explanatory)
-  app.post("/api/ai/summarize-video", aiApiLimiter, async (req, res) => {
-    try {
-      const {
-        video,
-        transcript,
-        formattedWithTimestamps,
-        provider = "gemini",
-        model = "gemini-4-hydrogen",
-        detailLevel = "concise",
-        generalPrompt,
-        videoCustomPrompt,
-        runtimeConfig,
-      } = req.body;
-      if (!video || !video.title) {
-        return res.status(400).json({ error: "Missing video metadata" });
-      }
-      if (video.videoId && !YOUTUBE_VIDEO_ID_RE.test(String(video.videoId))) {
-        return res.status(400).json({ error: "Invalid videoId format" });
-      }
+  function makeHttpError(message: string, status: number) {
+    const err: any = new Error(message);
+    err.status = status;
+    return err;
+  }
 
-      const rawContext =
-        formattedWithTimestamps && formattedWithTimestamps.trim().length > 40
-          ? formattedWithTimestamps
-          : transcript && transcript.trim().length > 20
-          ? transcript
-          : "";
+  async function summarizeVideoCore(body: any, signal?: AbortSignal) {
+    const {
+      video,
+      transcript,
+      formattedWithTimestamps,
+      provider = "gemini",
+      model = "gemini-4-hydrogen",
+      detailLevel = "concise",
+      generalPrompt,
+      videoCustomPrompt,
+      runtimeConfig,
+    } = body || {};
+    if (!video || !video.title) {
+      throw makeHttpError("Missing video metadata", 400);
+    }
+    if (video.videoId && !YOUTUBE_VIDEO_ID_RE.test(String(video.videoId))) {
+      throw makeHttpError("Invalid videoId format", 400);
+    }
 
-      const cappedTranscript = rawContext
-        ? rawContext.substring(0, 110000)
-        : `[No subtitles available. Synthesize thoroughly from the video metadata, chapters, tags, and full description below.]`;
-
-      const chaptersText =
-        Array.isArray(video.chapters) && video.chapters.length > 0
-          ? video.chapters.map((c: any) => `- ${c.time} ${c.title}`).join("\n")
-          : "None detected";
-
-      const depthRule =
-        detailLevel === "exhaustive"
-          ? "3. EXHAUSTIVE EXPLANATORY DEPTH: Produce thorough, comprehensive study notes with full step-by-step walkthroughs, verbatim code/commands/formulas, concrete examples, rationale, and edge cases so every detail from the transcript is preserved."
-          : "3. CONCISE YET COMPLETE & EXPLANATORY: Eliminate greetings, filler, sponsor chatter, and verbal repetition, while retaining 100% of the substantive facts, concepts, steps, tools, metrics, examples, and caveats. Never write vague one-liners or say 'etc.' — explain *what* each point is, *how* it works, and *why* it matters in crisp, scannable Markdown.";
-
-      const cleanGeneralPrompt = typeof generalPrompt === "string" ? generalPrompt.trim() : "";
-      const cleanVideoCustomPrompt = typeof videoCustomPrompt === "string" ? videoCustomPrompt.trim() : "";
-
-      const baseRulesBlock = cleanGeneralPrompt
-        ? `GENERAL SUMMARIZATION INSTRUCTIONS (USER CONFIGURED):\n${cleanGeneralPrompt}\n\nQUALITY & STRUCTURE STANDARDS:\n1. COMPLETE TRANSCRIPT COVERAGE: Walk through the entire transcript from beginning to end; do not skip middle or concluding sections.\n2. CLEAN MARKDOWN STRUCTURE: Start with a 2-3 sentence Overview, organize into logical ### section headings, use bold lead-ins (**Term/Step**: explanation), numbered workflows where sequential, and fenced code/formula blocks if spoken.\n${depthRule}\n4. FAITHFULNESS: Only report facts supported by the transcript, chapters, tags, or video description.\n5. Return ONLY valid JSON matching the requested schema.`
-        : `STRICT SUMMARIZATION STANDARDS:\n1. ZERO OMISSION FROM TRANSCRIPT: Walk through the entire transcript from start to finish and capture EVERY concept, argument, step, tool, command, parameter, metric, example, analogy, caveat, and conclusion. Never skip middle or ending segments.\n2. CLEAN MARKDOWN STRUCTURE: Start with a crisp 2-3 sentence **Overview**, organize body into clear \`###\` thematic/chronological sections, use bold lead-in bullets (\`- **Concept / Step**: ...\`), numbered lists for sequences, and fenced code/formulas when technical specifics appear. Include a \`### Nuances, Trade-offs & Caveats\` section when applicable.\n${depthRule}\n4. STAY FAITHFUL TO THE SOURCE: Only include information grounded in the transcript, chapters, tags, or video description.\n5. Return ONLY valid JSON matching the requested schema.`;
-
-      const videoOverrideBlock = cleanVideoCustomPrompt
-        ? `\n\nSPECIFIC CUSTOM PROMPT FOR THIS VIDEO (PRIORITIZE & APPLY CAREFULLY):\n${cleanVideoCustomPrompt}`
+    const rawContext =
+      formattedWithTimestamps && formattedWithTimestamps.trim().length > 40
+        ? formattedWithTimestamps
+        : transcript && transcript.trim().length > 20
+        ? transcript
         : "";
 
-      const systemInstruction = `You are an expert technical analyst and precision knowledge distiller.
+    const cappedTranscript = rawContext
+      ? rawContext.substring(0, 110000)
+      : `[No subtitles available. Synthesize thoroughly from the video metadata, chapters, tags, and full description below.]`;
+
+    const chaptersText =
+      Array.isArray(video.chapters) && video.chapters.length > 0
+        ? video.chapters.map((c: any) => `- ${c.time} ${c.title}`).join("\n")
+        : "None detected";
+
+    const depthRule =
+      detailLevel === "exhaustive"
+        ? "3. EXHAUSTIVE EXPLANATORY DEPTH: Produce thorough, comprehensive study notes with full step-by-step walkthroughs, verbatim code/commands/formulas, concrete examples, rationale, and edge cases so every detail from the transcript is preserved."
+        : "3. CONCISE YET COMPLETE & EXPLANATORY: Eliminate greetings, filler, sponsor chatter, and verbal repetition, while retaining 100% of the substantive facts, concepts, steps, tools, metrics, examples, and caveats. Never write vague one-liners or say 'etc.' — explain *what* each point is, *how* it works, and *why* it matters in crisp, scannable Markdown.";
+
+    const cleanGeneralPrompt = typeof generalPrompt === "string" ? generalPrompt.trim() : "";
+    const cleanVideoCustomPrompt = typeof videoCustomPrompt === "string" ? videoCustomPrompt.trim() : "";
+
+    const baseRulesBlock = cleanGeneralPrompt
+      ? `GENERAL SUMMARIZATION INSTRUCTIONS (USER CONFIGURED):\n${cleanGeneralPrompt}\n\nQUALITY & STRUCTURE STANDARDS:\n1. COMPLETE TRANSCRIPT COVERAGE: Walk through the entire transcript from beginning to end; do not skip middle or concluding sections.\n2. CLEAN MARKDOWN STRUCTURE: Start with a 2-3 sentence Overview, organize into logical ### section headings, use bold lead-ins (**Term/Step**: explanation), numbered workflows where sequential, and fenced code/formula blocks if spoken.\n${depthRule}\n4. FAITHFULNESS: Only report facts supported by the transcript, chapters, tags, or video description.\n5. Return ONLY valid JSON matching the requested schema.`
+      : `STRICT SUMMARIZATION STANDARDS:\n1. ZERO OMISSION FROM TRANSCRIPT: Walk through the entire transcript from start to finish and capture EVERY concept, argument, step, tool, command, parameter, metric, example, analogy, caveat, and conclusion. Never skip middle or ending segments.\n2. CLEAN MARKDOWN STRUCTURE: Start with a crisp 2-3 sentence **Overview**, organize body into clear \`###\` thematic/chronological sections, use bold lead-in bullets (\`- **Concept / Step**: ...\`), numbered lists for sequences, and fenced code/formulas when technical specifics appear. Include a \`### Nuances, Trade-offs & Caveats\` section when applicable.\n${depthRule}\n4. STAY FAITHFUL TO THE SOURCE: Only include information grounded in the transcript, chapters, tags, or video description.\n5. Return ONLY valid JSON matching the requested schema.`;
+
+    const videoOverrideBlock = cleanVideoCustomPrompt
+      ? `\n\nSPECIFIC CUSTOM PROMPT FOR THIS VIDEO (PRIORITIZE & APPLY CAREFULLY):\n${cleanVideoCustomPrompt}`
+      : "";
+
+    const systemInstruction = `You are an expert technical analyst and precision knowledge distiller.
 Your task is to read a single YouTube video's full transcript and metadata, and produce a well-structured, concise yet complete and thoroughly explanatory summary following the rules and JSON schema.
 
 ${baseRulesBlock}${videoOverrideBlock}`;
 
-      const userPrompt = `VIDEO METADATA:
+    const userPrompt = `VIDEO METADATA:
 - Title: ${video.title}
 - Channel: ${video.channelTitle || "Unknown"}
 - Duration: ${video.duration || "Unknown"}
@@ -1145,14 +1300,14 @@ ${(video.description || "N/A").substring(0, 5000)}
 
 FULL SUBTITLES / TRANSCRIPT:
 ${cappedTranscript}${
-        cleanVideoCustomPrompt
-          ? `\n\nVIDEO-SPECIFIC CUSTOM REQUEST:\n${cleanVideoCustomPrompt}`
-          : ""
-      }
+      cleanVideoCustomPrompt
+        ? `\n\nVIDEO-SPECIFIC CUSTOM REQUEST:\n${cleanVideoCustomPrompt}`
+        : ""
+    }
 
 Generate the complete, well-structured, concise yet explanatory JSON summary covering everything in this video.`;
 
-      const schemaPromptSuffix = `
+    const schemaPromptSuffix = `
 
 Return ONLY valid JSON matching this exact object schema:
 {
@@ -1164,98 +1319,122 @@ Return ONLY valid JSON matching this exact object schema:
   "contribution": "1-2 sentence synthesis of unique value"
 }`;
 
-      const externalResult = await runExternalJsonProvider(
-        provider,
-        model,
-        systemInstruction,
-        userPrompt + schemaPromptSuffix,
-        runtimeConfig
-      );
-      if (externalResult) {
-        if (!externalResult.parsed?.summary) {
-          return res.status(502).json({ error: "Model returned an empty video summary." });
-        }
-        return res.json({ ...externalResult.parsed, modelUsed: externalResult.modelUsed });
+    const externalResult = await runExternalJsonProvider(
+      provider,
+      model,
+      systemInstruction,
+      userPrompt + schemaPromptSuffix,
+      runtimeConfig,
+      signal
+    );
+    if (externalResult) {
+      if (!externalResult.parsed?.summary) {
+        throw makeHttpError("Model returned an empty video summary.", 502);
       }
+      return { ...externalResult.parsed, modelUsed: externalResult.modelUsed };
+    }
 
-      // Default: Gemini SDK (accepts any selected or custom Gemini model ID)
-      const ai = getGeminiClient(runtimeConfig?.geminiApiKey);
-      const requestedGeminiModel =
-        typeof model === "string" && model.trim() ? model.trim() : "gemini-4-hydrogen";
+    // Default: Gemini SDK (accepts any selected or custom Gemini model ID)
+    const ai = getGeminiClient(runtimeConfig?.geminiApiKey);
+    const requestedGeminiModel =
+      typeof model === "string" && model.trim() ? model.trim() : "gemini-4-hydrogen";
 
-      const summarySchemaConfig = {
-        systemInstruction,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            summary: {
-              type: Type.STRING,
-              description:
-                "Well-structured Markdown notes starting with a brief Overview, followed by ### headings, bold lead-in bullets, numbered workflows, and caveats. Must be concise (no filler) yet complete and explanatory enough that NO information, step, example, metric, or nuance from the video transcript is left out.",
-            },
-            mainTheme: {
-              type: Type.STRING,
-              description: "Concise 1-sentence core thesis or theme of this video.",
-            },
-            keyClaims: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: "Specific facts, arguments, mechanisms, or technical claims with brief explanatory context.",
-            },
-            keyTakeaways: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: "Actionable, concrete takeaways from the video.",
-            },
-            topicsCovered: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: "Short topic labels covered in this video.",
-            },
-            contribution: {
-              type: Type.STRING,
-              description: "1-2 sentence synthesis of what unique knowledge this video adds.",
-            },
+    const summarySchemaConfig = {
+      systemInstruction,
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          summary: {
+            type: Type.STRING,
+            description:
+              "Well-structured Markdown notes starting with a brief Overview, followed by ### headings, bold lead-in bullets, numbered workflows, and caveats. Must be concise (no filler) yet complete and explanatory enough that NO information, step, example, metric, or nuance from the video transcript is left out.",
           },
-          required: ["summary", "mainTheme", "keyClaims", "keyTakeaways", "topicsCovered", "contribution"],
+          mainTheme: {
+            type: Type.STRING,
+            description: "Concise 1-sentence core thesis or theme of this video.",
+          },
+          keyClaims: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: "Specific facts, arguments, mechanisms, or technical claims with brief explanatory context.",
+          },
+          keyTakeaways: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: "Actionable, concrete takeaways from the video.",
+          },
+          topicsCovered: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: "Short topic labels covered in this video.",
+          },
+          contribution: {
+            type: Type.STRING,
+            description: "1-2 sentence synthesis of what unique knowledge this video adds.",
+          },
         },
+        required: ["summary", "mainTheme", "keyClaims", "keyTakeaways", "topicsCovered", "contribution"],
+      },
+    };
+
+    let result: { text: string; modelUsed: string };
+
+    if (rawContext) {
+      result = await generateGeminiResilient(
+        ai,
+        requestedGeminiModel,
+        userPrompt,
+        summarySchemaConfig,
+        85000,
+        signal
+      );
+    } else {
+      const ytPart: any = {
+        fileData: { fileUri: `https://www.youtube.com/watch?v=${video.videoId}` },
       };
-
-      let result: { text: string; modelUsed: string };
-
-      if (rawContext) {
-        result = await generateGeminiResilient(ai, requestedGeminiModel, userPrompt, summarySchemaConfig, 85000);
-      } else {
-        const ytPart: any = {
-          fileData: { fileUri: `https://www.youtube.com/watch?v=${video.videoId}` },
-        };
-        if (video.durationSeconds && video.durationSeconds > 1800) {
-          ytPart.videoMetadata = { startOffset: "0s", endOffset: "1800s" };
-        }
-        try {
-          result = await generateGeminiResilient(
-            ai,
-            requestedGeminiModel,
-            [ytPart, { text: userPrompt }],
-            summarySchemaConfig,
-            90000
-          );
-        } catch (fileErr: any) {
-          const errMsg = String(fileErr?.message || "");
-          if (errMsg.includes("API_KEY_INVALID") || errMsg.includes("API key not valid")) {
-            throw fileErr;
-          }
-          console.warn(`Direct YouTube fileData failed for ${video.videoId}, falling back to metadata summary:`, errMsg.slice(0, 150));
-          result = await generateGeminiResilient(ai, requestedGeminiModel, userPrompt, summarySchemaConfig, 65000);
-        }
+      if (video.durationSeconds && video.durationSeconds > 1800) {
+        ytPart.videoMetadata = { startOffset: "0s", endOffset: "1800s" };
       }
-
-      const parsed = safeParseJson(result.text);
-      if (!parsed.summary) {
-        return res.status(502).json({ error: "Model returned an empty video summary." });
+      try {
+        result = await generateGeminiResilient(
+          ai,
+          requestedGeminiModel,
+          [ytPart, { text: userPrompt }],
+          summarySchemaConfig,
+          90000,
+          signal
+        );
+      } catch (fileErr: any) {
+        if (signal?.aborted || fileErr?.name === "AbortError") throw fileErr;
+        const errMsg = String(fileErr?.message || "");
+        if (errMsg.includes("API_KEY_INVALID") || errMsg.includes("API key not valid")) {
+          throw fileErr;
+        }
+        console.warn(`Direct YouTube fileData failed for ${video.videoId}, falling back to metadata summary:`, errMsg.slice(0, 150));
+        result = await generateGeminiResilient(
+          ai,
+          requestedGeminiModel,
+          userPrompt,
+          summarySchemaConfig,
+          65000,
+          signal
+        );
       }
-      return res.json({ ...parsed, modelUsed: result.modelUsed });
+    }
+
+    const parsed = safeParseJson(result.text);
+    if (!parsed.summary) {
+      throw makeHttpError("Model returned an empty video summary.", 502);
+    }
+    return { ...parsed, modelUsed: result.modelUsed };
+  }
+
+  // 4. API Route: Single-Video Detailed Summary (Concise yet complete & explanatory)
+  app.post("/api/ai/summarize-video", aiApiLimiter, async (req, res) => {
+    try {
+      const result = await summarizeVideoCore(req.body);
+      return res.json(result);
     } catch (error: any) {
       console.error("Summarize Video Error:", error);
       const status = error?.status || error?.code || 500;
@@ -1266,64 +1445,67 @@ Return ONLY valid JSON matching this exact object schema:
     }
   });
 
-  // 5. API Route: Cumulative Master Blog Synthesis (Supports both Per-Video Cumulative Rewrite & Single-Pass Compilation)
-  app.post("/api/ai/compile-blog", aiApiLimiter, async (req, res) => {
-    try {
-      const {
-        playlistTitle,
-        summaries,
-        provider = "gemini",
-        model = "gemini-4-hydrogen",
-        masterBlogPrompt,
-        customBlogPrompt,
-        existingMasterBlog,
-        incrementalVideo,
-        runtimeConfig,
-      } = req.body;
+  async function compileBlogCore(body: any, signal?: AbortSignal) {
+    const {
+      playlistTitle,
+      summaries,
+      provider = "gemini",
+      model = "gemini-4-hydrogen",
+      masterBlogPrompt,
+      customBlogPrompt,
+      existingMasterBlog,
+      incrementalVideo,
+      runtimeConfig,
+    } = body || {};
 
-      const isIncremental = Boolean(incrementalVideo && incrementalVideo.summary);
-      if (!isIncremental && (!Array.isArray(summaries) || summaries.length === 0)) {
-        return res.status(400).json({ error: "At least one video summary is required to compile the Master Blog." });
-      }
+    const isIncremental = Boolean(incrementalVideo && incrementalVideo.summary);
+    if (!isIncremental && (!Array.isArray(summaries) || summaries.length === 0)) {
+      throw makeHttpError("At least one video summary is required to compile the Master Blog.", 400);
+    }
 
-      const cleanMasterPrompt = typeof masterBlogPrompt === "string" ? masterBlogPrompt.trim() : "";
-      const cleanCustomBlogPrompt = typeof customBlogPrompt === "string" ? customBlogPrompt.trim() : "";
-      const cleanExistingBlog = typeof existingMasterBlog === "string" ? existingMasterBlog.trim() : "";
+    const cleanMasterPrompt = typeof masterBlogPrompt === "string" ? masterBlogPrompt.trim() : "";
+    const cleanCustomBlogPrompt = typeof customBlogPrompt === "string" ? customBlogPrompt.trim() : "";
+    const cleanExistingBlog = typeof existingMasterBlog === "string" ? existingMasterBlog.trim() : "";
 
-      const customBlogAddon = cleanCustomBlogPrompt
-        ? `\n\nOPTIONAL CUSTOM MASTER BLOG REQUEST (PRIORITIZE & INCORPORATE CAREFULLY):\n${cleanCustomBlogPrompt}`
-        : "";
+    const customBlogAddon = cleanCustomBlogPrompt
+      ? `\n\nOPTIONAL CUSTOM MASTER BLOG REQUEST (PRIORITIZE & INCORPORATE CAREFULLY):\n${cleanCustomBlogPrompt}`
+      : "";
 
-      let systemInstruction = "";
-      let userPrompt = "";
+    let systemInstruction = "";
+    let userPrompt = "";
 
-      if (isIncremental) {
-        const incVid = incrementalVideo.video || {};
-        const incSum = incrementalVideo.summary;
-        const incTranscript =
-          typeof incrementalVideo.transcript === "string"
-            ? incrementalVideo.transcript.trim().substring(0, 55000)
-            : "";
-        const vidIndex = incrementalVideo.videoIndex || 1;
-        const totalVids = incrementalVideo.totalVideos || (Array.isArray(summaries) ? summaries.length : 1);
+    if (isIncremental) {
+      const incVid = incrementalVideo.video || {};
+      const incSum = incrementalVideo.summary;
+      const transcriptCharCap =
+        cleanExistingBlog.length > 35000
+          ? 12000
+          : cleanExistingBlog.length > 15000
+          ? 25000
+          : 55000;
+      const incTranscript =
+        typeof incrementalVideo.transcript === "string"
+          ? incrementalVideo.transcript.trim().substring(0, transcriptCharCap)
+          : "";
+      const vidIndex = incrementalVideo.videoIndex || 1;
+      const totalVids = incrementalVideo.totalVideos || (Array.isArray(summaries) ? summaries.length : 1);
 
-        const baseCumulativeRules = cleanMasterPrompt
-          ? `USER-CONFIGURED MASTER BLOG INSTRUCTIONS:\n${cleanMasterPrompt}\n\nCUMULATIVE MERGE & REWRITE RULES:\n- Preserve EVERY substantive fact, step, example, metric, and explanation already present in the Existing Master Blog.\n- Cumulatively weave in all new insights from the incoming video transcript & summary, rearranging chapters and rewriting transitions so the entire Master Blog stays unified, logically ordered, and deeply explanatory.\n- Return ONLY valid JSON matching the requested schema.`
-          : `YOUR MISSION (CUMULATIVE COLLECTION, REARRANGEMENT & REWRITE — VIDEO ${vidIndex} OF ${totalVids}):
+      const baseCumulativeRules = cleanMasterPrompt
+        ? `USER-CONFIGURED MASTER BLOG INSTRUCTIONS:\n${cleanMasterPrompt}\n\nCUMULATIVE MERGE & REWRITE RULES:\n- Preserve EVERY substantive fact, step, example, metric, and explanation already present in the Existing Master Blog.\n- Cumulatively weave in all new insights from the incoming video transcript & summary, rearranging chapters and rewriting transitions so the entire Master Blog stays unified, logically ordered, and deeply explanatory.`
+        : `YOUR MISSION (CUMULATIVE COLLECTION, REARRANGEMENT & REWRITE — VIDEO ${vidIndex} OF ${totalVids}):
 You are progressively building ONE comprehensive, publication-grade Master Blog as each video transcript & summary is passed in.
 
 STRICT REQUIREMENTS:
 1. ZERO LOSS OF PREVIOUS KNOWLEDGE: If an Existing Master Blog is provided, you MUST retain EVERY important concept, step, example, metric, command, nuance, and explanation from it. Do NOT shrink or delete prior details as new videos arrive.
 2. COMPLETE INGESTION OF NEW VIDEO: Carefully extract every important idea, workflow, example, nuance, and detail from the incoming video's transcript and summary.
 3. REARRANGE & REWRITE COHESIVELY (NEVER APPEND AWKWARDLY): Do NOT simply tack a "Video ${vidIndex}" section onto the bottom. Merge overlapping concepts, place related ideas from earlier videos and the new video side-by-side inside logical progressive thematic chapters (# Title, ## Chapters, ### Subsections), clarify relationships/contrasts, and rewrite transitions so the entire blog reads as one seamless, deeply detailed master guide.
-4. EXPLANATORY & WELL-STRUCTURED PROSE: Use clear headings, explanatory paragraphs, bold key terms, numbered steps for workflows, comparison tables/lists where useful, and blockquote callouts for core principles.
-5. Return ONLY valid JSON matching the requested schema.`;
+4. EXPLANATORY & WELL-STRUCTURED PROSE: Use clear headings, explanatory paragraphs, bold key terms, numbered steps for workflows, comparison tables/lists where useful, and blockquote callouts for core principles.`;
 
-        systemInstruction = `You are a master editorial architect performing cumulative knowledge synthesis.
+      systemInstruction = `You are a master editorial architect performing cumulative knowledge synthesis.
 
 ${baseCumulativeRules}${customBlogAddon}`;
 
-        userPrompt = `PLAYLIST TITLE: ${playlistTitle || "YouTube Research Playlist"}
+      userPrompt = `PLAYLIST TITLE: ${playlistTitle || "YouTube Research Playlist"}
 CUMULATIVE PROGRESS: Integrating Video ${vidIndex} of ${totalVids}
 
 ${
@@ -1351,17 +1533,16 @@ ${
     ? `\nRAW TRANSCRIPT EXCERPT / REFERENCE (check for any fine-grained details, commands, examples, or nuances):\n${incTranscript}`
     : ""
 }${
-          cleanCustomBlogPrompt
-            ? `\n\nADDITIONAL CUSTOM MASTER BLOG INSTRUCTIONS:\n${cleanCustomBlogPrompt}`
-            : ""
-        }
+        cleanCustomBlogPrompt
+          ? `\n\nADDITIONAL CUSTOM MASTER BLOG INSTRUCTIONS:\n${cleanCustomBlogPrompt}`
+          : ""
+      }
 
 Produce the updated, rearranged, and rewritten cumulative Master Blog now (preserving all details from before and from this video).`;
-      } else {
-        // Single-Pass Cumulative Compilation (with optional existingMasterBlog if adding a batch)
-        const formattedSummaries = summaries
-          .map(
-            (s: any, idx: number) => `=== VIDEO ${idx + 1}: ${s.title} ===
+    } else {
+      const formattedSummaries = summaries
+        .map(
+          (s: any, idx: number) => `=== VIDEO ${idx + 1}: ${s.title} ===
 Video ID: ${s.videoId}
 Channel: ${s.channelTitle || "Unknown"} | Duration: ${s.duration || "N/A"}
 Main Theme: ${s.mainTheme}
@@ -1373,27 +1554,26 @@ ${(s.keyTakeaways || []).map((t: string) => `- ${t}`).join("\n")}
 Detailed Video Summary:
 ${s.summary}
 `
-          )
-          .join("\n----------------------------------------\n\n");
+        )
+        .join("\n----------------------------------------\n\n");
 
-        const baseMission = cleanMasterPrompt
-          ? `USER-CONFIGURED MASTER BLOG INSTRUCTIONS:\n${cleanMasterPrompt}\n\nADDITIONAL OUTPUT REQUIREMENTS:\n- Preserve all important details from every video summary (and any Existing Master Blog if provided), rearrange them into unified thematic chapters, and rewrite into cohesive prose.\n- Also output clean thematic topicClusters grouping the processed videoIds by theme.\n- Return ONLY valid JSON matching the requested schema.`
-          : `YOUR MISSION:
+      const baseMission = cleanMasterPrompt
+        ? `USER-CONFIGURED MASTER BLOG INSTRUCTIONS:\n${cleanMasterPrompt}\n\nADDITIONAL OUTPUT REQUIREMENTS:\n- Preserve all important details from every video summary (and any Existing Master Blog if provided), rearrange them into unified thematic chapters, and rewrite into cohesive prose.\n- Also output clean thematic topicClusters grouping the processed videoIds by theme.`
+        : `YOUR MISSION:
 Perform a cumulative collection, structural rearrangement, and deep editorial rewrite of all selected video summaries into ONE cohesive, well-structured, deeply detailed Master Blog article.
 
 STRICT REQUIREMENTS:
 1. COVER EVERYTHING WITHOUT OMISSION: Every meaningful concept, explanation, step, command, comparison, statistic, caveat, and example across all video summaries (and any Existing Master Blog if provided) must be preserved and woven into the Master Blog.
 2. REARRANGE & REWRITE LOGICALLY (NOT A LAZY VIDEO-BY-VIDEO LIST): Synthesize across videos! Group related concepts into progressive thematic chapters/sections (foundations -> core mechanisms -> practical workflows & examples -> trade-offs -> takeaways), resolve or highlight contrasting perspectives across videos, and rewrite seamlessly so it reads like a single authoritative reference book/guide.
 3. THOROUGH EXPLANATIONS: Write clear, engaging, publication-grade Markdown prose with descriptive headings (#, ##, ###), explanatory paragraphs, numbered procedures, bulleted breakdowns, and callout blockquotes for core principles.
-4. TOPIC CLUSTERS: Also output clean thematic clusters grouping the processed videoIds by theme.
-5. Return ONLY valid JSON matching the requested schema.`;
+4. TOPIC CLUSTERS: Also provide thematic clusters grouping the processed videoIds by theme.`;
 
-        systemInstruction = `You are a master editorial writer and knowledge synthesis engine.
+      systemInstruction = `You are a master editorial writer and knowledge synthesis engine.
 You will receive the COMPLETE collection of AI-generated summaries for all selected videos in a YouTube playlist.
 
 ${baseMission}${customBlogAddon}`;
 
-        userPrompt = `PLAYLIST TITLE: ${playlistTitle || "YouTube Research Playlist"}
+      userPrompt = `PLAYLIST TITLE: ${playlistTitle || "YouTube Research Playlist"}
 TOTAL VIDEOS TO SYNTHESIZE: ${summaries.length}
 ${
   cleanExistingBlog
@@ -1402,84 +1582,151 @@ ${
 }
 COMPLETE COLLECTION OF VIDEO SUMMARIES:
 ${formattedSummaries}${
-          cleanCustomBlogPrompt
-            ? `\n\nADDITIONAL CUSTOM MASTER BLOG INSTRUCTIONS:\n${cleanCustomBlogPrompt}`
-            : ""
-        }
+        cleanCustomBlogPrompt
+          ? `\n\nADDITIONAL CUSTOM MASTER BLOG INSTRUCTIONS:\n${cleanCustomBlogPrompt}`
+          : ""
+      }
 
 Compile the comprehensive, rearranged, and rewritten Master Blog and thematic topic clusters now.`;
-      }
+    }
 
-      const blogSchemaPromptSuffix = `
+    // For external / local CLI providers, use clean Markdown delimiters so huge blogs never break JSON escaping
+    const delimitedBlogPromptSuffix = `
 
-Return ONLY valid JSON matching this exact object schema:
-{
-  "masterBlog": "Complete, deeply detailed Markdown Master Blog starting with an # H1 title",
-  "topicClusters": [{"theme": "Theme", "description": "Description", "videoIds": ["id1"]}],
-  "synthesisOverview": "1-2 sentence overview of synthesis"
-}`;
+Format your response EXACTLY using these delimiters (do NOT wrap the Markdown inside a JSON string):
 
-      const externalResult = await runExternalJsonProvider(
-        provider,
-        model,
-        systemInstruction,
-        userPrompt + blogSchemaPromptSuffix,
-        runtimeConfig
-      );
-      if (externalResult) {
-        if (!externalResult.parsed?.masterBlog) {
-          return res.status(502).json({ error: "Model returned an empty Master Blog." });
+<<<MASTER_BLOG_MARKDOWN>>>
+# Title
+(Write the complete Markdown Master Blog here directly)
+<<<END_MASTER_BLOG_MARKDOWN>>>
+
+<<<BLOG_META_JSON>>>
+{"topicClusters": [{"theme": "Theme", "description": "Description", "videoIds": ["id1"]}], "synthesisOverview": "1-2 sentence overview"}
+<<<END_BLOG_META_JSON>>>`;
+
+    const externalTextRes = await callExternalProviderText(
+      provider,
+      model,
+      systemInstruction,
+      userPrompt + delimitedBlogPromptSuffix,
+      runtimeConfig,
+      signal
+    );
+    if (externalTextRes) {
+      const rawOut = externalTextRes.text || "";
+      const startTag = "<<<MASTER_BLOG_MARKDOWN>>>";
+      const endTag = "<<<END_MASTER_BLOG_MARKDOWN>>>";
+      const metaStartTag = "<<<BLOG_META_JSON>>>";
+      const metaEndTag = "<<<END_BLOG_META_JSON>>>";
+
+      const sIdx = rawOut.indexOf(startTag);
+      if (sIdx !== -1) {
+        const afterStart = rawOut.slice(sIdx + startTag.length);
+        const eIdx = afterStart.indexOf(endTag);
+        const mIdx = afterStart.indexOf(metaStartTag);
+        const cutIdx = eIdx !== -1 ? eIdx : mIdx !== -1 ? mIdx : afterStart.length;
+        const masterBlog = afterStart.slice(0, cutIdx).trim();
+
+        let topicClusters: any[] = [];
+        let synthesisOverview = "";
+        const msIdx = rawOut.indexOf(metaStartTag);
+        if (msIdx !== -1) {
+          const afterMeta = rawOut.slice(msIdx + metaStartTag.length);
+          const meIdx = afterMeta.indexOf(metaEndTag);
+          const metaRaw = (meIdx !== -1 ? afterMeta.slice(0, meIdx) : afterMeta).trim();
+          try {
+            const metaJson = safeParseJson(metaRaw);
+            if (Array.isArray(metaJson?.topicClusters)) topicClusters = metaJson.topicClusters;
+            if (typeof metaJson?.synthesisOverview === "string") synthesisOverview = metaJson.synthesisOverview;
+          } catch {
+            // Non-fatal metadata fallback
+          }
         }
-        return res.json({ ...externalResult.parsed, modelUsed: externalResult.modelUsed });
+        if (!masterBlog) {
+          throw makeHttpError("Model returned an empty Master Blog.", 502);
+        }
+        return { masterBlog, topicClusters, synthesisOverview, modelUsed: externalTextRes.modelUsed };
       }
 
-      const ai = getGeminiClient(runtimeConfig?.geminiApiKey);
-      const requestedGeminiModel =
-        typeof model === "string" && model.trim() ? model.trim() : "gemini-4-hydrogen";
+      // Fallback if model returned JSON or plain Markdown directly
+      if (rawOut.trim().startsWith("{") || rawOut.includes('"masterBlog"')) {
+        try {
+          const parsed = safeParseJson(rawOut);
+          if (parsed?.masterBlog) {
+            return { ...parsed, modelUsed: externalTextRes.modelUsed };
+          }
+        } catch {
+          // Fall through to plain Markdown check below if valid headings exist
+        }
+      }
 
-      const { text: responseText, modelUsed } = await generateGeminiResilient(
-        ai,
-        requestedGeminiModel,
-        userPrompt,
-        {
-          systemInstruction,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              masterBlog: {
-                type: Type.STRING,
-                description:
-                  "Complete, deeply detailed, well-structured Markdown Master Blog that cumulatively collects, rearranges into thematic chapters, and rewrites all content without omitting any important information.",
-              },
-              topicClusters: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    theme: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    videoIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  },
-                  required: ["theme", "description", "videoIds"],
+      const plainMd = rawOut.trim();
+      if (plainMd.length >= 120 && /^#\s+/m.test(plainMd)) {
+        return {
+          masterBlog: plainMd,
+          topicClusters: [],
+          synthesisOverview: "Compiled Master Blog.",
+          modelUsed: externalTextRes.modelUsed,
+        };
+      }
+      throw makeHttpError("Model returned an empty Master Blog.", 502);
+    }
+
+    const ai = getGeminiClient(runtimeConfig?.geminiApiKey);
+    const requestedGeminiModel =
+      typeof model === "string" && model.trim() ? model.trim() : "gemini-4-hydrogen";
+
+    const { text: responseText, modelUsed } = await generateGeminiResilient(
+      ai,
+      requestedGeminiModel,
+      userPrompt,
+      {
+        systemInstruction,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            masterBlog: {
+              type: Type.STRING,
+              description:
+                "Complete, deeply detailed, well-structured Markdown Master Blog that cumulatively collects, rearranges into thematic chapters, and rewrites all content without omitting any important information.",
+            },
+            topicClusters: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  theme: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  videoIds: { type: Type.ARRAY, items: { type: Type.STRING } },
                 },
-              },
-              synthesisOverview: {
-                type: Type.STRING,
-                description: "1-2 sentence summary of how the master blog unified and rearranged the material.",
+                required: ["theme", "description", "videoIds"],
               },
             },
-            required: ["masterBlog", "topicClusters", "synthesisOverview"],
+            synthesisOverview: {
+              type: Type.STRING,
+              description: "1-2 sentence summary of how the master blog unified and rearranged the material.",
+            },
           },
+          required: ["masterBlog", "topicClusters", "synthesisOverview"],
         },
-        120000
-      );
+      },
+      120000,
+      signal
+    );
 
-      const parsed = safeParseJson(responseText);
-      if (!parsed.masterBlog) {
-        return res.status(502).json({ error: "Model returned an empty Master Blog." });
-      }
-      return res.json({ ...parsed, modelUsed });
+    const parsed = safeParseJson(responseText);
+    if (!parsed.masterBlog) {
+      throw makeHttpError("Model returned an empty Master Blog.", 502);
+    }
+    return { ...parsed, modelUsed };
+  }
+
+  // 5. API Route: Cumulative Master Blog Synthesis (Supports both Per-Video Cumulative Rewrite & Single-Pass Compilation)
+  app.post("/api/ai/compile-blog", aiApiLimiter, async (req, res) => {
+    try {
+      const result = await compileBlogCore(req.body);
+      return res.json(result);
     } catch (error: any) {
       console.error("Compile Blog Error:", error);
       const status = error?.status || error?.code || 500;
@@ -1489,6 +1736,23 @@ Return ONLY valid JSON matching this exact object schema:
       });
     }
   });
+
+  // 6. Persistent Background Synthesis Jobs (survive browser tab reload / discarding)
+  const jobsReadLimiter = createRateLimiter({
+    windowMs: 60_000,
+    max: 600,
+    label: "Background synthesis polling",
+  });
+  app.use(
+    "/api/jobs",
+    createSynthJobsRouter({
+      extractTranscriptCore,
+      summarizeVideoCore,
+      compileBlogCore,
+      readLimiter: jobsReadLimiter,
+      aiLimiter: aiApiLimiter,
+    })
+  );
 
   // Vite dev middleware vs. production static bundle serving
   const isCompiledBundle =

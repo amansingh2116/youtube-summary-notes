@@ -53,6 +53,135 @@ export function validateSafeBaseUrl(rawUrl?: string): string | null {
   throw new Error("Custom Base URL must use HTTPS (or HTTP on localhost / 127.0.0.1).");
 }
 
+function repairLikelyJson(text: string): string {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  const src = start !== -1 ? text.slice(start, end > start ? end + 1 : undefined) : text;
+
+  let out = "";
+  let inString = false;
+  let escapeNext = false;
+  const stack: Array<"{" | "["> = [];
+  let expectKey = false;
+
+  const peekNextNonWs = (fromIdx: number): { ch: string; idx: number } => {
+    for (let j = fromIdx; j < src.length; j++) {
+      const c = src[j];
+      if (!/\s/.test(c)) return { ch: c, idx: j };
+    }
+    return { ch: "", idx: -1 };
+  };
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+
+    if (inString) {
+      if (escapeNext) {
+        if (/^["\\/bfnrtu]$/.test(ch)) {
+          out += ch;
+        } else {
+          out = out.slice(0, -1) + "\\\\" + ch;
+        }
+        escapeNext = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escapeNext = true;
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        out += " ";
+        continue;
+      }
+      if (ch === '"') {
+        const next = peekNextNonWs(i + 1);
+        const top = stack[stack.length - 1];
+        let closesString = false;
+        if (!next.ch) {
+          closesString = true;
+        } else if (expectKey && top === "{") {
+          closesString = next.ch === ":";
+        } else if (next.ch === "}" || next.ch === "]") {
+          closesString = true;
+        } else if (next.ch === ",") {
+          const afterComma = peekNextNonWs(next.idx + 1);
+          if (
+            !afterComma.ch ||
+            afterComma.ch === "}" ||
+            afterComma.ch === "]" ||
+            afterComma.ch === '"' ||
+            (top === "[" && /[\[{\-0-9tfn]/.test(afterComma.ch))
+          ) {
+            closesString = true;
+          }
+        }
+        if (closesString) {
+          inString = false;
+          expectKey = false;
+          out += '"';
+        } else {
+          out += '\\"';
+        }
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === "{") {
+      stack.push("{");
+      expectKey = true;
+      out += ch;
+    } else if (ch === "}") {
+      out = out.replace(/,\s*$/, "");
+      if (stack[stack.length - 1] === "{") stack.pop();
+      expectKey = false;
+      out += ch;
+    } else if (ch === "[") {
+      stack.push("[");
+      expectKey = false;
+      out += ch;
+    } else if (ch === "]") {
+      out = out.replace(/,\s*$/, "");
+      if (stack[stack.length - 1] === "[") stack.pop();
+      expectKey = false;
+      out += ch;
+    } else if (ch === ",") {
+      out += ch;
+      if (stack[stack.length - 1] === "{") expectKey = true;
+    } else if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+
+  if (inString) {
+    if (escapeNext) out = out.slice(0, -1);
+    out += '"';
+  }
+  out = out.replace(/,\s*$/, "");
+  while (stack.length > 0) {
+    const top = stack.pop();
+    out += top === "{" ? "}" : "]";
+  }
+  return out;
+}
+
 export function safeParseJson(raw: string): any {
   const trimmed = (raw || "")
     .trim()
@@ -60,16 +189,36 @@ export function safeParseJson(raw: string): any {
     .replace(/^```\s*/i, "")
     .replace(/```$/i, "")
     .trim();
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const firstBrace = trimmed.indexOf("{");
-    const lastBrace = trimmed.lastIndexOf("}");
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-    }
-    throw new Error("AI response was not valid JSON.");
+
+  const candidates: string[] = [trimmed];
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
   }
+
+  let lastErr: any = null;
+  for (const cand of candidates) {
+    try {
+      return JSON.parse(cand);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  // Attempt deterministic repair (unescaped quotes/newlines/backslashes/trailing commas)
+  for (const cand of candidates) {
+    try {
+      const repaired = repairLikelyJson(cand);
+      return JSON.parse(repaired);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
+  throw new Error(
+    lastErr?.message ? `Invalid JSON response (${lastErr.message})` : "AI response was not valid JSON."
+  );
 }
 
 export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -109,12 +258,42 @@ export function getGeminiClient(overrideApiKey?: string): GoogleGenAI {
 
 const modelCooldownUntil: Record<string, number> = {};
 
+function makeAbortError(label = "Operation aborted") {
+  const err = new Error(label);
+  err.name = "AbortError";
+  return err;
+}
+
+function createLinkedSignal(timeoutMs: number, externalSignal?: AbortSignal): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+  const onExternalAbort = () => controller.abort(makeAbortError());
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(makeAbortError());
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
 export async function generateGeminiResilient(
   ai: GoogleGenAI,
   preferredModel: string,
   contents: any,
   config: any,
-  timeoutMs: number = 65000
+  timeoutMs: number = 65000,
+  externalSignal?: AbortSignal
 ): Promise<{ text: string; modelUsed: string }> {
   const cleanPreferred = (preferredModel || "").trim() || "gemini-4-hydrogen";
   const fallbacks = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"].filter(
@@ -131,6 +310,7 @@ export async function generateGeminiResilient(
 
   for (const modelName of candidates) {
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (externalSignal?.aborted) throw makeAbortError();
       try {
         const resp = await withTimeout(
           ai.models.generateContent({
@@ -180,12 +360,12 @@ export async function generateGeminiResilient(
   throw lastError || new Error("All Gemini model attempts failed.");
 }
 
-export async function callOpenAIJson(
+async function callOpenAIRaw(
   model: string,
   systemInstruction: string,
   userPrompt: string,
-  options?: { apiKey?: string; baseUrl?: string }
-): Promise<any> {
+  options?: { apiKey?: string; baseUrl?: string; signal?: AbortSignal; forceJson?: boolean }
+): Promise<string> {
   let safeBase =
     validateSafeBaseUrl(options?.baseUrl) ||
     validateSafeBaseUrl(getConfiguredSecret("OPENAI_BASE_URL")) ||
@@ -218,86 +398,127 @@ export async function callOpenAIJson(
     );
   }
 
+  const forceJson = options?.forceJson !== false;
   const endpoint = `${safeBase}/chat/completions`;
   const payloadBase: any = {
     model: (model || "").trim() || "gpt-4o-mini",
     messages: [
       {
         role: "system",
-        content:
-          systemInstruction +
-          "\n\nReturn ONLY raw valid JSON matching the requested schema.",
+        content: forceJson
+          ? systemInstruction + "\n\nReturn ONLY raw valid JSON matching the requested schema."
+          : systemInstruction,
       },
       { role: "user", content: userPrompt },
     ],
   };
 
-  let resp = await fetch(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({ ...payloadBase, response_format: { type: "json_object" } }),
-    signal: AbortSignal.timeout(120000),
-  });
-
-  // Some OpenAI-compatible servers / older models reject response_format: json_object
-  if (!resp.ok && resp.status === 400) {
+  const linked = createLinkedSignal(300_000, options?.signal);
+  let resp: Response;
+  try {
     resp = await fetch(endpoint, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify(payloadBase),
-      signal: AbortSignal.timeout(120000),
+      body: JSON.stringify(
+        forceJson ? { ...payloadBase, response_format: { type: "json_object" } } : payloadBase
+      ),
+      signal: linked.signal,
     });
+
+    // Some OpenAI-compatible servers / older models reject response_format: json_object
+    if (forceJson && !resp.ok && resp.status === 400 && !options?.signal?.aborted) {
+      resp = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payloadBase),
+        signal: linked.signal,
+      });
+    }
+  } finally {
+    linked.cleanup();
   }
 
   const data = await resp.json();
   if (!resp.ok) {
     throw new Error(data?.error?.message || `OpenAI-compatible API error (${resp.status})`);
   }
-  const rawContent = data.choices?.[0]?.message?.content || "{}";
-  return safeParseJson(rawContent);
+  return data.choices?.[0]?.message?.content || "";
 }
 
-export async function callAnthropicJson(
+export async function callOpenAIJson(
   model: string,
   systemInstruction: string,
   userPrompt: string,
-  options?: { apiKey?: string }
+  options?: { apiKey?: string; baseUrl?: string; signal?: AbortSignal }
 ): Promise<any> {
+  const raw = await callOpenAIRaw(model, systemInstruction, userPrompt, {
+    ...options,
+    forceJson: true,
+  });
+  return safeParseJson(raw || "{}");
+}
+
+async function callAnthropicRaw(
+  model: string,
+  systemInstruction: string,
+  userPrompt: string,
+  options?: { apiKey?: string; signal?: AbortSignal; forceJson?: boolean }
+): Promise<string> {
   const apiKey = (options?.apiKey || "").trim() || getConfiguredSecret("ANTHROPIC_API_KEY");
   if (!apiKey) {
     throw new Error(
       "ANTHROPIC_API_KEY is not configured. Add it in server .env or paste a key in Settings."
     );
   }
-  const resp = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: (model || "").trim() || "claude-3-5-sonnet-latest",
-      max_tokens: 8192,
-      system:
-        systemInstruction +
-        "\n\nReturn ONLY raw valid JSON matching the schema without markdown fences.",
-      messages: [{ role: "user", content: userPrompt }],
-    }),
-    signal: AbortSignal.timeout(120000),
-  });
+  const forceJson = options?.forceJson !== false;
+  const linked = createLinkedSignal(300_000, options?.signal);
+  let resp: Response;
+  try {
+    resp = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: (model || "").trim() || "claude-3-5-sonnet-latest",
+        max_tokens: 16384,
+        system: forceJson
+          ? systemInstruction +
+            "\n\nReturn ONLY raw valid JSON matching the schema without markdown fences."
+          : systemInstruction,
+        messages: [{ role: "user", content: userPrompt }],
+      }),
+      signal: linked.signal,
+    });
+  } finally {
+    linked.cleanup();
+  }
   const data = await resp.json();
   if (!resp.ok) {
     throw new Error(data?.error?.message || `Anthropic API error (${resp.status})`);
   }
-  const raw = data.content?.[0]?.text || "{}";
-  return safeParseJson(raw);
+  return data.content?.[0]?.text || "";
+}
+
+export async function callAnthropicJson(
+  model: string,
+  systemInstruction: string,
+  userPrompt: string,
+  options?: { apiKey?: string; signal?: AbortSignal }
+): Promise<any> {
+  const raw = await callAnthropicRaw(model, systemInstruction, userPrompt, {
+    ...options,
+    forceJson: true,
+  });
+  return safeParseJson(raw || "{}");
 }
 
 // --- Local IDE / Agent CLI Detection & Execution ---
@@ -305,6 +526,7 @@ export async function callAnthropicJson(
 async function checkCliInstalled(cmd: string, args: string[] = ["--version"]): Promise<boolean> {
   return new Promise((resolve) => {
     const child = spawn(cmd, args, {
+      cwd: os.tmpdir(),
       stdio: "ignore",
       shell: process.platform === "win32" && !path.isAbsolute(cmd),
       windowsHide: true,
@@ -381,6 +603,7 @@ async function discoverAgyModels(agyExe: string, forceRefresh = false): Promise<
   try {
     const out = await new Promise<string>((resolve, reject) => {
       const child = spawn(agyExe, ["models"], {
+        cwd: os.tmpdir(),
         stdio: ["ignore", "pipe", "ignore"],
         shell: process.platform === "win32" && !path.isAbsolute(agyExe),
         windowsHide: true,
@@ -470,7 +693,15 @@ export async function detectLocalClis(forceRefresh = false) {
   return clis;
 }
 
-async function runAgyOnce(agyExe: string, targetModel: string, fullPrompt: string) {
+const CLI_TIMEOUT_MS = 420_000;
+
+async function runAgyOnceRaw(
+  agyExe: string,
+  targetModel: string,
+  fullPrompt: string,
+  signal?: AbortSignal
+): Promise<{ text: string; modelUsed: string }> {
+  if (signal?.aborted) throw makeAbortError();
   const ndjsonOut = await new Promise<string>((resolve, reject) => {
     const child = spawn(
       agyExe,
@@ -485,6 +716,7 @@ async function runAgyOnce(agyExe: string, targetModel: string, fullPrompt: strin
         "-p=",
       ],
       {
+        cwd: os.tmpdir(),
         stdio: ["pipe", "pipe", "pipe"],
         shell: process.platform === "win32" && !path.isAbsolute(agyExe),
         windowsHide: true,
@@ -492,21 +724,47 @@ async function runAgyOnce(agyExe: string, targetModel: string, fullPrompt: strin
     );
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const onAbort = () => {
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(makeAbortError());
+      }
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
     const timer = setTimeout(() => {
       try {
         child.kill("SIGTERM");
       } catch {}
-      reject(new Error(`Antigravity CLI (${targetModel}) timed out after 180s.`));
-    }, 180_000);
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(
+          new Error(`Antigravity CLI (${targetModel}) timed out after ${Math.round(CLI_TIMEOUT_MS / 1000)}s.`)
+        );
+      }
+    }, CLI_TIMEOUT_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     child.stdout?.on("data", (d) => (stdout += d.toString()));
     child.stderr?.on("data", (d) => (stderr += d.toString()));
     child.on("error", (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new Error(`Failed to launch agy: ${err.message}`));
     });
     child.on("exit", (code) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (code !== 0 && !stdout.trim()) {
         return reject(new Error(stderr.trim() || `agy exited with code ${code}`));
       }
@@ -541,21 +799,15 @@ async function runAgyOnce(agyExe: string, targetModel: string, fullPrompt: strin
   if (agyError && !responseText.trim()) {
     throw new Error(agyError);
   }
-  const parsed = safeParseJson(responseText || ndjsonOut);
-  return { parsed, modelUsed: `agy:${targetModel}` };
+  return { text: responseText || ndjsonOut, modelUsed: `agy:${targetModel}` };
 }
 
-export async function callLocalCliJson(
+async function callLocalCliRaw(
   modelId: string,
-  systemInstruction: string,
-  userPrompt: string
-): Promise<{ parsed: any; modelUsed: string }> {
-  const fullPrompt = `${systemInstruction}
-
-Return ONLY raw valid JSON matching the schema without markdown fences or commentary.
-
-${userPrompt}`;
-
+  fullPrompt: string,
+  signal?: AbortSignal
+): Promise<{ text: string; modelUsed: string }> {
+  if (signal?.aborted) throw makeAbortError();
   const [tool, variant = "default"] = (modelId || "agy::gemini-4-hydrogen-medium").split("::");
 
   if (tool === "agy") {
@@ -566,12 +818,13 @@ ${userPrompt}`;
     }
     const targetModel = variant && variant !== "default" ? variant : "gemini-4-hydrogen-medium";
     try {
-      return await runAgyOnce(agyExe, targetModel, fullPrompt);
+      return await runAgyOnceRaw(agyExe, targetModel, fullPrompt, signal);
     } catch (err: any) {
+      if (signal?.aborted || err?.name === "AbortError") throw err;
       if (String(err?.message || "").includes("is not recognized as a known model")) {
         // agy occasionally hits transient model registry warm-up; retry once
         await new Promise((r) => setTimeout(r, 1500));
-        return await runAgyOnce(agyExe, targetModel, fullPrompt);
+        return await runAgyOnceRaw(agyExe, targetModel, fullPrompt, signal);
       }
       throw err;
     }
@@ -631,6 +884,7 @@ ${userPrompt}`;
       exitCode: number | null;
     }>((resolve, reject) => {
       const child = spawn(cmd, args, {
+        cwd: os.tmpdir(),
         stdio: ["pipe", "pipe", "pipe"],
         shell: process.platform === "win32",
         windowsHide: true,
@@ -638,12 +892,34 @@ ${userPrompt}`;
 
       let stdout = "";
       let stderr = "";
+      let settled = false;
+      const onAbort = () => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(makeAbortError());
+        }
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
       const timer = setTimeout(() => {
         try {
           child.kill("SIGTERM");
         } catch {}
-        reject(new Error(`Local CLI (${modelId}) timed out after 180s.`));
-      }, 180_000);
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(
+            new Error(`Local CLI (${modelId}) timed out after ${Math.round(CLI_TIMEOUT_MS / 1000)}s.`)
+          );
+        }
+      }, CLI_TIMEOUT_MS);
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (d) => {
         stdout += d.toString();
@@ -652,11 +928,15 @@ ${userPrompt}`;
         stderr += d.toString();
       });
       child.on("error", (err) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(new Error(`Failed to launch ${cmd}: ${err.message}`));
       });
       child.on("exit", (code) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         if (codexOutFile && fs.existsSync(codexOutFile)) {
           const msg = fs.readFileSync(codexOutFile, "utf-8").trim();
           if (msg) return resolve({ output: msg, stderr, exitCode: code });
@@ -671,18 +951,22 @@ ${userPrompt}`;
       child.stdin?.end();
     });
 
-    try {
-      const parsed = safeParseJson(output);
-      return { parsed, modelUsed: `local-cli:${modelId}` };
-    } catch (parseErr: any) {
-      const cleanOut = output.trim();
-      const cleanErr = cliStderr.trim();
-      if (exitCode !== 0 || /^API Error:/i.test(cleanOut)) {
+    const cleanOut = output.trim();
+    const cleanErr = cliStderr.trim();
+    if ((exitCode !== 0 && !cleanOut) || /^API Error:/i.test(cleanOut)) {
+      const detail = (cleanOut || cleanErr || `${cmd} exited with code ${exitCode}`).slice(0, 500);
+      throw new Error(`${cmd} (${modelId}) failed: ${detail}`);
+    }
+    if (exitCode !== 0) {
+      // If JSON parses cleanly despite exit code, allow downstream caller to inspect; otherwise throw clear CLI detail
+      try {
+        safeParseJson(output);
+      } catch {
         const detail = (cleanOut || cleanErr || `${cmd} exited with code ${exitCode}`).slice(0, 500);
         throw new Error(`${cmd} (${modelId}) failed: ${detail}`);
       }
-      throw parseErr;
     }
+    return { text: output, modelUsed: `local-cli:${modelId}` };
   } finally {
     if (codexOutFile && fs.existsSync(codexOutFile)) {
       try {
@@ -690,6 +974,66 @@ ${userPrompt}`;
       } catch {}
     }
   }
+}
+
+export async function callLocalCliJson(
+  modelId: string,
+  systemInstruction: string,
+  userPrompt: string,
+  signal?: AbortSignal
+): Promise<{ parsed: any; modelUsed: string }> {
+  const fullPrompt = `${systemInstruction}
+
+Return ONLY raw valid JSON matching the schema without markdown fences or commentary.
+
+${userPrompt}`;
+
+  const first = await callLocalCliRaw(modelId, fullPrompt, signal);
+  try {
+    return { parsed: safeParseJson(first.text), modelUsed: first.modelUsed };
+  } catch (firstErr: any) {
+    if (signal?.aborted || firstErr?.name === "AbortError") throw firstErr;
+    // Retry once cleanly with strict JSON escaping reminder if output was malformed
+    const retryPrompt = `${fullPrompt}
+
+CRITICAL JSON FORMAT REMINDER: Ensure the response is strictly valid JSON. Escape every inner double-quote inside text as \\" and every line break inside strings as \\n.`;
+    const second = await callLocalCliRaw(modelId, retryPrompt, signal);
+    return { parsed: safeParseJson(second.text), modelUsed: second.modelUsed };
+  }
+}
+
+export async function callExternalProviderText(
+  provider: string,
+  model: string,
+  systemInstruction: string,
+  userPrompt: string,
+  runtimeConfig?: RuntimeAIConfigServer,
+  signal?: AbortSignal
+): Promise<{ text: string; modelUsed: string } | null> {
+  if (provider === "openai") {
+    const text = await callOpenAIRaw(model, systemInstruction, userPrompt, {
+      apiKey: runtimeConfig?.openaiApiKey,
+      baseUrl: runtimeConfig?.openaiBaseUrl,
+      signal,
+      forceJson: false,
+    });
+    return { text, modelUsed: model };
+  }
+  if (provider === "anthropic") {
+    const text = await callAnthropicRaw(model, systemInstruction, userPrompt, {
+      apiKey: runtimeConfig?.anthropicApiKey,
+      signal,
+      forceJson: false,
+    });
+    return { text, modelUsed: model };
+  }
+  if (provider === "local-cli") {
+    const fullPrompt = `${systemInstruction}
+
+${userPrompt}`;
+    return await callLocalCliRaw(model, fullPrompt, signal);
+  }
+  return null;
 }
 
 // --- Dynamic Model Discovery ---

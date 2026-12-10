@@ -1,15 +1,19 @@
 # ChronicleAI — YouTube Playlist Summarizer, Slide Extractor & Study Notes Workbench
 
-ChronicleAI is a full-stack YouTube & local video knowledge workbench. It turns any public YouTube playlist into structured per-video summaries and a cohesive **Master Blog**, extracts presentation slides with **OCR**, **visual cropping**, **manual frame capture**, and **PowerPoint/ZIP export**, and includes a persistent **Markdown Study Notes** workspace—both per playlist video and in a standalone **Slide & Note Studio** mode.
+ChronicleAI is a full-stack YouTube & local video knowledge workbench. It turns any public YouTube **playlist or single video** into structured summaries and a cohesive **Master Blog**, extracts presentation slides with **OCR**, **visual cropping**, **manual frame capture**, and **PowerPoint/ZIP export**, and includes a persistent **Markdown Study Notes** workspace—both inside the main queue and in a standalone **Slide & Note Studio** mode.
 
 ---
 
 ## Key Features
 
-### 1. Playlist & Master Blog Mode
-- **Multi-Tier YouTube Extraction**:
-  - Uses YouTube Data API v3 (`YOUTUBE_API_KEY`) when configured, with automatic HTML web-scraping fallback (supporting both `lockupViewModel` and legacy `playlistVideoRenderer` playlist layouts).
+### 1. Playlist / Single-Video & Master Blog Mode
+- **Multi-Tier YouTube Extraction (Playlists & Single Videos)**:
+  - Accepts **any YouTube Playlist URL/ID** OR **Single Video URL/ID** (`watch?v=...`, `youtu.be/...`, `shorts/...`, `live/...`, or 11-character ID), populating the sidebar queue with identical controls and sub-tabs whether 1 video or 100 are loaded (plus a 1-click **"Just this video" / "Load full playlist"** toggle when a URL contains both `v=` and `list=`).
+  - Uses YouTube Data API v3 (`YOUTUBE_API_KEY`) when configured, with automatic HTML/Innertube/oEmbed web-scraping fallback (`GET /api/playlist/:playlistId` and `GET /api/video/:videoId`).
   - 5-tier transcript extractor (YouTube Innertube, Watch-page player JSON, `youtube-transcript`, `youtube-captions-scraper`, plus chunked Gemini multimodal YouTube URL transcription fallback when captions are disabled or blocked).
+- **Persistent Workspace & Background Synthesis Recovery**:
+  - Continuously auto-saves loaded videos/playlists, selections, extracted transcripts, completed summaries, Master Blogs, per-video/blog prompts, IDE `.txt` bundles, settings, and personal study notes to browser **IndexedDB + `localStorage`**.
+  - Runs synthesis and transcript extraction in persistent backend background jobs (`/api/jobs/run`, `/api/jobs/:jobId`), so if your browser tab reloads or gets discarded by Chrome Memory Saver while you work on other apps, returning automatically restores everything and reconnects live to any running job.
 - **Dynamic 2-Panel Workbench**:
   - **Left Sidebar**: Playlist queue, Select All / Select None checkboxes, live transcript/summary/slide/note status tags, per-video activity cues/errors, and the dynamic **Master Blog** launch box.
   - **Main Reader**: Per-video tabs for **Summary**, **Transcript**, **Slides & OCR**, **Notes**, and **Video Details & Chapters**.
@@ -48,16 +52,18 @@ See [`docs/SLIDE_STUDIO_GUIDE.md`](docs/SLIDE_STUDIO_GUIDE.md) for the complete 
 ## Project Structure
 
 ```text
-├── server.ts                        # Express server, YouTube playlist/transcript & AI routes, Vite/static hosting
+├── server.ts                        # Express server, YouTube playlist/video/transcript & AI routes, Vite/static hosting
 ├── server/
 │   ├── aiProviders.ts               # Dynamic AI model discovery, API providers & Local IDE CLI runners (agy, codex, claude, gemini)
-│   └── slidesRoutes.ts              # /api/slides/* REST endpoints, streaming upload, task queue & exports
+│   ├── slidesRoutes.ts              # /api/slides/* REST endpoints, streaming upload, task queue & exports
+│   └── synthJobs.ts                 # /api/jobs/* persistent background synthesis & transcript job runner
 ├── scripts/
 │   └── slide_engine.py              # Python OpenCV, imagehash, Tesseract/OCR.space, yt-dlp & python-pptx worker
 ├── src/
-│   ├── App.tsx                      # Main workbench, Playlist & Blog mode, mode switcher & persistent state
-│   ├── aiClient.ts                  # Client helpers for summarization, Master Blog, model discovery & IDE prompt builders
+│   ├── App.tsx                      # Main workbench, Playlist/Single-Video & Blog mode, mode switcher & recovery
+│   ├── aiClient.ts                  # Client helpers for summarization, Master Blog, background jobs & IDE prompt builders
 │   ├── slidesClient.ts              # Typed client for /api/slides/* APIs and task polling
+│   ├── workspaceStorage.ts          # IndexedDB + localStorage persistence for full session restoration across reloads
 │   ├── types.ts                     # Shared TypeScript interfaces
 │   ├── index.css                    # Tailwind theme, Markdown styling & dual-range slider styles
 │   └── components/
@@ -78,10 +84,10 @@ See [`docs/SLIDE_STUDIO_GUIDE.md`](docs/SLIDE_STUDIO_GUIDE.md) for the complete 
 ## Security & Privacy Model
 
 - Server-side API keys (`GEMINI_API_KEY`, `YOUTUBE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OCR_SPACE_API_KEY`) live strictly in `.env` or host environment variables and are never sent to the browser.
-- Optionally, you may enter **runtime API keys** or custom **OpenAI-compatible Base URLs** inside **Settings -> API Keys & Custom Endpoints**; these are stored only in your own browser (`localStorage`), forwarded per-request to your local Express backend, and never persisted on the server.
+- Optionally, you may enter **runtime API keys** or custom **OpenAI-compatible Base URLs** inside **Settings -> API Keys & Custom Endpoints**; these are stored only in your own browser (`localStorage`), forwarded per-request to your local Express backend, and never written to disk on the server.
 - Local IDE / Agent CLIs (`agy`, `codex`, `claude`, `gemini`) run non-interactively using your own existing local IDE/CLI logins.
-- User settings, video selections, transcripts, summaries, personal study notes, and slide preferences live per-browser in client memory/`localStorage`.
-- Temporary downloaded/uploaded videos and extracted slides are stored in the OS temp directory (`SLIDES_CACHE_DIR`, defaulting to `<tmpdir>/chronicle-ai-slides`).
+- User settings, loaded queues, video selections, transcripts, summaries, prompts, personal study notes, and slide preferences live per-browser in IndexedDB / `localStorage`.
+- Temporary downloaded/uploaded videos, extracted slides, and sanitized background synthesis job snapshots are stored in the OS temp directory (`SLIDES_CACHE_DIR`, defaulting to `<tmpdir>/chronicle-ai-slides`).
 
 ---
 
@@ -155,3 +161,15 @@ ChronicleAI builds into a single full-stack Node.js server (`dist/server.cjs`) s
 | `npm start` | Starts the compiled production server on `0.0.0.0:${PORT:-3000}` |
 | `npm run lint` | Runs TypeScript type checking (`tsc --noEmit`) |
 | `npm run clean` | Removes build artifacts (`dist/`) |
+
+---
+
+## Future Roadmap
+
+Planned enhancements for upcoming releases:
+
+- **AI Audio-to-Transcript for Uncaptioned & Local Videos**: Automatic speech-to-text transcription (e.g., Whisper / local STT / Gemini audio) for YouTube videos without subtitles and uploaded local video files in **Slide & Note Studio**.
+- **Live Captions, Save, Translate & AI Synthesis with Multi-Tier Fallback**: Real-time caption capture/streaming, multi-language translation, and saving of transcripts/notes backed by cascading fallback layers:
+  1. **Backend / API Caption Tier** (YouTube captions & metadata extractors).
+  2. **Audio Tier** (audio-track extraction & AI speech recognition when captions are missing).
+  3. **Visual / OCR Tier** (periodic frame capture & OCR text synthesis when narration alone misses on-screen slides, code, or diagrams).

@@ -36,6 +36,7 @@ import {
   AIProviderOption,
   AppMode,
   OutputMode,
+  ReaderMode,
   ResearchNote,
   RuntimeAIConfig,
   SlideCapabilities,
@@ -43,9 +44,11 @@ import {
   SlideJob,
   SlideJobSettings,
   SlideTaskStatus,
+  SynthJobState,
   SynthesisState,
   TranscriptPayload,
   VideoMetadata,
+  VideoSubTab,
 } from './types';
 import {
   createDefaultJobSettings,
@@ -63,16 +66,23 @@ import {
   ExtractedVideoBundle,
   buildIDEMasterBlogPrompt,
   buildIDESummariesPrompt,
-  compileMasterBlogViaServer,
+  cancelBackgroundSynthJob,
   discoverModelsViaServer,
   fetchAIConfig,
+  fetchBackgroundSynthJob,
+  fetchLatestBackgroundSynthJob,
   parseIDEJsonArrayResponse,
-  summarizeVideoViaServer,
+  startBackgroundSynthJob,
 } from './aiClient';
+import {
+  PersistedWorkspaceSnapshot,
+  clearWorkspaceSnapshot,
+  loadWorkspaceSnapshot,
+  sanitizeNoteArray,
+  saveWorkspaceSnapshot,
+} from './workspaceStorage';
 
 type DetailLevel = 'concise' | 'exhaustive';
-type ReaderMode = 'video' | 'master-blog' | 'ide-workbench';
-type VideoSubTab = 'summary' | 'transcript' | 'slides' | 'notes' | 'details';
 type VideoPromptMode = 'default' | 'default-plus-custom' | 'custom';
 type BlogPromptMode = 'default' | 'custom';
 type BlogSynthesisStrategy = 'cumulative-per-video' | 'single-pass';
@@ -189,14 +199,22 @@ function resolveMasterBlogPrompt(s: UserSettings): string | undefined {
 export default function App() {
   const initialSettings = useMemo(() => loadSavedSettings(), []);
 
-  // Playlist & selection state
+  // Playlist / Single Video & selection state
   const [playlistUrl, setPlaylistUrl] = useState('');
+  const [playlistKey, setPlaylistKey] = useState('');
+  const playlistKeyRef = useRef('');
+  const [isSingleVideo, setIsSingleVideo] = useState(false);
   const [playlistTitle, setPlaylistTitle] = useState('');
   const [playlistSource, setPlaylistSource] = useState('');
   const [playlistCue, setPlaylistCue] = useState('');
   const [videos, setVideos] = useState<VideoMetadata[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [activeVideoId, setActiveVideoId] = useState<string | null>(null);
+  const [activeBgRunId, setActiveBgRunId] = useState<string | null>(null);
+  const activeBgRunIdRef = useRef<string | null>(null);
+  const hasHydratedWorkspaceRef = useRef(false);
+  const activePollTimerRef = useRef<number | null>(null);
+  const pollRunTokenRef = useRef(0);
 
   // Navigation & responsive layout state
   const [appMode, setAppMode] = useState<AppMode>('playlist');
@@ -271,8 +289,6 @@ export default function App() {
   const [videoErrors, setVideoErrors] = useState<Record<string, string>>({});
   const [videoCues, setVideoCues] = useState<Record<string, string>>({});
 
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const stopRequestedRef = useRef<boolean>(false);
   const selectedIdsRef = useRef<Set<string>>(selectedIds);
 
   // IDE Assistant Workbench state
@@ -309,6 +325,101 @@ export default function App() {
   useEffect(() => {
     blogVideoIdsRef.current = blogVideoIds;
   }, [blogVideoIds]);
+
+  useEffect(() => {
+    playlistKeyRef.current = playlistKey;
+  }, [playlistKey]);
+
+  useEffect(() => {
+    activeBgRunIdRef.current = activeBgRunId;
+  }, [activeBgRunId]);
+
+  const latestSnapshotRef = useRef<PersistedWorkspaceSnapshot | null>(null);
+  latestSnapshotRef.current = {
+    version: 1,
+    updatedAt: Date.now(),
+    playlistUrl,
+    playlistKey,
+    playlistTitle,
+    playlistSource,
+    playlistCue,
+    isSingleVideo,
+    videos,
+    selectedIds: Array.from(selectedIds),
+    activeVideoId,
+    appMode,
+    readerMode,
+    videoSubTab,
+    transcriptMap,
+    state,
+    blogVideoIds,
+    videoCustomPrompts,
+    customBlogPrompt,
+    videoErrors,
+    videoCues,
+    ideBundles,
+    ideSummariesInput,
+    ideBlogInput,
+    activeStudioJobId,
+    activeBgRunId,
+    videoNotesMap,
+    jobSettingsMap,
+  };
+
+  useEffect(() => {
+    if (!hasHydratedWorkspaceRef.current || !latestSnapshotRef.current) return;
+    const snap = latestSnapshotRef.current;
+    const timer = window.setTimeout(() => {
+      void saveWorkspaceSnapshot(snap);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [
+    playlistUrl,
+    playlistKey,
+    playlistTitle,
+    playlistSource,
+    playlistCue,
+    isSingleVideo,
+    videos,
+    selectedIds,
+    activeVideoId,
+    appMode,
+    readerMode,
+    videoSubTab,
+    transcriptMap,
+    state,
+    blogVideoIds,
+    videoCustomPrompts,
+    customBlogPrompt,
+    videoErrors,
+    videoCues,
+    ideBundles,
+    ideSummariesInput,
+    ideBlogInput,
+    activeStudioJobId,
+    activeBgRunId,
+    videoNotesMap,
+    jobSettingsMap,
+  ]);
+
+  useEffect(() => {
+    const flushWorkspace = () => {
+      if (hasHydratedWorkspaceRef.current && latestSnapshotRef.current) {
+        void saveWorkspaceSnapshot({ ...latestSnapshotRef.current, updatedAt: Date.now() });
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') flushWorkspace();
+    };
+    window.addEventListener('pagehide', flushWorkspace);
+    window.addEventListener('beforeunload', flushWorkspace);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushWorkspace);
+      window.removeEventListener('beforeunload', flushWorkspace);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     liveSettingsRef.current = settings;
@@ -367,7 +478,7 @@ export default function App() {
     setHasYouTubeApiKey(cfg.hasYouTubeApiKey);
     const currentProv = cfg.providers.find((p) => p.id === liveSettingsRef.current.provider);
     if (currentProv && !currentProv.available) {
-      const preferredOrder: AIEngineMode[] = ['gemini', 'openai', 'anthropic', 'ide-assistant'];
+      const preferredOrder: AIEngineMode[] = ['gemini', 'openai', 'anthropic', 'local-cli', 'ide-assistant'];
       const fallbackProv =
         preferredOrder
           .map((id) => cfg.providers.find((p) => p.id === id && p.available))
@@ -385,9 +496,267 @@ export default function App() {
     }
   };
 
+  const stopPollingSynthJob = () => {
+    pollRunTokenRef.current += 1;
+    if (activePollTimerRef.current !== null) {
+      window.clearTimeout(activePollTimerRef.current);
+      activePollTimerRef.current = null;
+    }
+  };
+
+  const applySynthJobSnapshot = (job: SynthJobState) => {
+    const incomingTranscripts = job.completedTranscripts || {};
+    if (Object.keys(incomingTranscripts).length > 0) {
+      transcriptMapRef.current = { ...transcriptMapRef.current, ...incomingTranscripts };
+      setTranscriptMap((prev) => ({ ...prev, ...incomingTranscripts }));
+    }
+
+    const incomingEnriched = job.enrichedVideos || {};
+    if (Object.keys(incomingEnriched).length > 0) {
+      setVideos((prev) =>
+        prev.map((v) =>
+          incomingEnriched[v.videoId] ? { ...v, ...incomingEnriched[v.videoId] } : v
+        )
+      );
+    }
+
+    const incomingNotesMap = job.completedNotes || {};
+    const incomingNotes = Object.values(incomingNotesMap);
+    if (incomingNotes.length > 0 || job.currentBlog || job.topicClusters?.length) {
+      setState((prev) => {
+        const mergedNotes =
+          incomingNotes.length > 0
+            ? [
+                ...prev.researchNotes.filter((n) => !incomingNotesMap[n.videoId]),
+                ...incomingNotes,
+              ]
+            : prev.researchNotes;
+        notesRef.current = mergedNotes;
+      const nextBlog =
+        job.currentBlog !== undefined
+          ? job.currentBlog || (job.blogVideoIds?.length === 0 ? '' : prev.currentBlog)
+          : prev.currentBlog;
+      stateBlogRef.current = nextBlog;
+        return {
+          ...prev,
+          researchNotes: mergedNotes,
+          currentBlog: nextBlog,
+          topicClusters:
+            job.topicClusters && job.topicClusters.length > 0
+              ? job.topicClusters
+              : prev.topicClusters,
+        };
+      });
+    }
+
+    if (job.blogVideoIds && (job.blogVideoIds.length > 0 || job.currentBlog)) {
+      blogVideoIdsRef.current = job.blogVideoIds;
+      setBlogVideoIds(job.blogVideoIds);
+    }
+
+    if (job.mode === 'ide-extract' && Array.isArray(job.ideBundles) && job.ideBundles.length > 0) {
+      setIdeBundles(job.ideBundles);
+    }
+
+    if (job.videoCues && Object.keys(job.videoCues).length > 0) {
+      setVideoCues((prev) => ({ ...prev, ...job.videoCues }));
+    }
+
+    setVideoErrors((prev) => {
+      const next = { ...prev, ...(job.videoErrors || {}) };
+      for (const vid of Object.keys(incomingNotesMap)) {
+        delete next[vid];
+      }
+      return next;
+    });
+
+    if (job.playlistCue) {
+      setPlaylistCue(job.playlistCue);
+    }
+
+    setProgress({
+      phase: job.phase || 'done',
+      current: job.current || 0,
+      total: job.total || 0,
+      status: job.statusText || '',
+      activeVideoId: job.activeVideoId || '',
+    });
+
+    const stillRunning = job.status === 'running';
+    setIsProcessing(stillRunning);
+    setIsCompilingBlog(stillRunning && job.phase === 'compiling-blog');
+
+    if (!stillRunning) {
+      activeBgRunIdRef.current = null;
+      setActiveBgRunId(null);
+      setSingleVideoBusyId(null);
+      if (job.errorMsg) setErrorMsg(job.errorMsg);
+      if (job.infoMsg) setInfoMsg(job.infoMsg);
+      if (job.status === 'completed' && job.mode === 'ai' && job.compileMasterBlogAfter && job.currentBlog) {
+        setReaderMode('master-blog');
+        setMobilePane('reader');
+      }
+    }
+  };
+
+  const startPollingSynthJob = (jobId: string) => {
+    stopPollingSynthJob();
+    const myToken = pollRunTokenRef.current;
+
+    const tick = async () => {
+      if (pollRunTokenRef.current !== myToken) return;
+      try {
+        const job = await fetchBackgroundSynthJob(jobId);
+        if (pollRunTokenRef.current !== myToken) return;
+        applySynthJobSnapshot(job);
+        if (job.status === 'running') {
+          activePollTimerRef.current = window.setTimeout(tick, 900);
+        } else {
+          stopPollingSynthJob();
+        }
+      } catch {
+        if (pollRunTokenRef.current !== myToken) return;
+        // Tolerate brief hiccup when waking from sleep / backgrounding
+        activePollTimerRef.current = window.setTimeout(tick, 2000);
+      }
+    };
+
+    activePollTimerRef.current = window.setTimeout(tick, 750);
+  };
+
   useEffect(() => {
+    let cancelled = false;
+
+    const init = async () => {
+      try {
+        const snap = await loadWorkspaceSnapshot();
+        if (cancelled) return;
+        if (snap) {
+          setPlaylistUrl(snap.playlistUrl || '');
+          playlistKeyRef.current = snap.playlistKey || '';
+          setPlaylistKey(snap.playlistKey || '');
+          setPlaylistTitle(snap.playlistTitle || '');
+          setPlaylistSource(snap.playlistSource || '');
+          setIsSingleVideo(Boolean(snap.isSingleVideo));
+
+          const restoredVideos = Array.isArray(snap.videos) ? snap.videos : [];
+          setVideos(restoredVideos);
+
+          const restoredSel = new Set(Array.isArray(snap.selectedIds) ? snap.selectedIds : []);
+          selectedIdsRef.current = restoredSel;
+          setSelectedIds(restoredSel);
+          setActiveVideoId(snap.activeVideoId || restoredVideos[0]?.videoId || null);
+
+          if (snap.appMode) setAppMode(snap.appMode);
+          if (snap.readerMode) setReaderMode(snap.readerMode);
+          if (snap.videoSubTab) setVideoSubTab(snap.videoSubTab);
+
+          const restoredTranscripts = snap.transcriptMap || {};
+          transcriptMapRef.current = restoredTranscripts;
+          setTranscriptMap(restoredTranscripts);
+
+          const restoredNotes = sanitizeNoteArray(snap.state?.researchNotes);
+          const restoredBlog = snap.state?.currentBlog || '';
+          notesRef.current = restoredNotes;
+          stateBlogRef.current = restoredBlog;
+          setState({
+            currentBlog: restoredBlog,
+            researchNotes: restoredNotes,
+            topicClusters: Array.isArray(snap.state?.topicClusters) ? snap.state.topicClusters : [],
+            changeLog: Array.isArray(snap.state?.changeLog) ? snap.state.changeLog : [],
+          });
+
+          const restoredBlogIds = Array.isArray(snap.blogVideoIds) ? snap.blogVideoIds : [];
+          blogVideoIdsRef.current = restoredBlogIds;
+          setBlogVideoIds(restoredBlogIds);
+
+          const restoredPrompts = snap.videoCustomPrompts || {};
+          videoCustomPromptsRef.current = restoredPrompts;
+          setVideoCustomPrompts(restoredPrompts);
+
+          const restoredBlogPrompt = snap.customBlogPrompt || '';
+          customBlogPromptRef.current = restoredBlogPrompt;
+          setCustomBlogPrompt(restoredBlogPrompt);
+
+          setVideoErrors(snap.videoErrors || {});
+          const cleanedCues: Record<string, string> = {};
+          for (const [k, v] of Object.entries(snap.videoCues || {})) {
+            cleanedCues[k] =
+              !snap.activeBgRunId && /^(Extracting|Summarizing)/i.test(v)
+                ? 'Paused before completion — ready to resume'
+                : v;
+          }
+          setVideoCues(cleanedCues);
+          setPlaylistCue(snap.playlistCue || '');
+          setIdeBundles(Array.isArray(snap.ideBundles) ? snap.ideBundles : []);
+          setIdeSummariesInput(snap.ideSummariesInput || '');
+          setIdeBlogInput(snap.ideBlogInput || '');
+          if (snap.activeStudioJobId) setActiveStudioJobId(snap.activeStudioJobId);
+
+          if (snap.videoNotesMap) {
+            setVideoNotesMap((prev) => ({ ...snap.videoNotesMap, ...prev }));
+          }
+          if (snap.jobSettingsMap) {
+            setJobSettingsMap((prev) => ({ ...snap.jobSettingsMap, ...prev }));
+          }
+
+          activeBgRunIdRef.current = snap.activeBgRunId || null;
+          setActiveBgRunId(snap.activeBgRunId || null);
+
+          hasHydratedWorkspaceRef.current = true;
+
+          // Reconnect to active or recently completed background job on backend
+          let recoveredJob: SynthJobState | null = null;
+          if (snap.activeBgRunId) {
+            try {
+              recoveredJob = await fetchBackgroundSynthJob(snap.activeBgRunId);
+            } catch {
+              recoveredJob = null;
+            }
+          }
+          if (!recoveredJob && snap.playlistKey) {
+            try {
+              const latest = await fetchLatestBackgroundSynthJob(snap.playlistKey);
+              if (latest && (latest.status === 'running' || latest.updatedAt > (snap.updatedAt || 0))) {
+                recoveredJob = latest;
+              }
+            } catch {
+              // ignore
+            }
+          }
+
+          if (!cancelled && recoveredJob) {
+            applySynthJobSnapshot(recoveredJob);
+            if (recoveredJob.status === 'running') {
+              activeBgRunIdRef.current = recoveredJob.id;
+              setActiveBgRunId(recoveredJob.id);
+              startPollingSynthJob(recoveredJob.id);
+              setInfoMsg('Reconnected to your background synthesis job seamlessly.');
+            } else if (snap.activeBgRunId) {
+              setInfoMsg(
+                recoveredJob.infoMsg ||
+                  'Restored your saved session and synced completed background progress.'
+              );
+            }
+          } else if (!cancelled && snap.activeBgRunId) {
+            activeBgRunIdRef.current = null;
+            setActiveBgRunId(null);
+            if (restoredVideos.length > 0) {
+              setInfoMsg('Restored your saved videos, transcripts, summaries, prompts, and settings.');
+            }
+          } else if (!cancelled && restoredVideos.length > 0) {
+            setInfoMsg('Restored your saved session automatically.');
+          }
+        }
+      } finally {
+        hasHydratedWorkspaceRef.current = true;
+      }
+    };
+
+    void init();
+
     fetchSlideCapabilities()
-      .then((cap) => setSlideCapabilities(cap))
+      .then((cap) => !cancelled && setSlideCapabilities(cap))
       .catch(() => {});
     refreshSlideJobs();
 
@@ -401,10 +770,15 @@ export default function App() {
 
     const loader = hasRuntime ? discoverModelsViaServer(rc, false) : fetchAIConfig();
     loader
-      .then(applyDiscoveredConfig)
+      .then((cfg) => !cancelled && applyDiscoveredConfig(cfg))
       .catch((err) => {
         console.warn('Could not load AI config:', err);
       });
+
+    return () => {
+      cancelled = true;
+      stopPollingSynthJob();
+    };
   }, []);
 
   const handleOpenSettings = () => {
@@ -517,50 +891,172 @@ export default function App() {
     return null;
   };
 
-  const handleLoadPlaylist = async (e?: React.FormEvent) => {
+  const extractVideoId = (input: string): string | null => {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    if (/^[A-Za-z0-9_-]{11}$/.test(trimmed)) return trimmed;
+    try {
+      const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      const parsed = new URL(normalized);
+      const host = parsed.hostname.replace(/^www\.|^m\./i, '').toLowerCase();
+      if (host === 'youtu.be') {
+        const seg = parsed.pathname.split('/').filter(Boolean)[0];
+        if (seg && /^[A-Za-z0-9_-]{11}$/.test(seg)) return seg;
+      }
+      if (host.endsWith('youtube.com') || host === 'youtube-nocookie.com') {
+        const vParam = parsed.searchParams.get('v');
+        if (vParam && /^[A-Za-z0-9_-]{11}$/.test(vParam)) return vParam;
+        const parts = parsed.pathname.split('/').filter(Boolean);
+        if (['shorts', 'live', 'embed', 'v'].includes(parts[0]) && parts[1] && /^[A-Za-z0-9_-]{11}$/.test(parts[1])) {
+          return parts[1];
+        }
+      }
+    } catch {
+      const m = trimmed.match(/(?:[?&]v=|youtu\.be\/|\/(?:shorts|live|embed)\/)([A-Za-z0-9_-]{11})/);
+      if (m) return m[1];
+    }
+    return null;
+  };
+
+  const detectedUrlPlaylistId = useMemo(() => extractPlaylistId(playlistUrl), [playlistUrl]);
+  const detectedUrlVideoId = useMemo(() => extractVideoId(playlistUrl), [playlistUrl]);
+
+  const handleClearWorkspace = async () => {
+    if (isProcessing || isCompilingBlog) return;
+    stopPollingSynthJob();
+    activeBgRunIdRef.current = null;
+    setActiveBgRunId(null);
+    setPlaylistUrl('');
+    playlistKeyRef.current = '';
+    setPlaylistKey('');
+    setPlaylistTitle('');
+    setPlaylistSource('');
+    setPlaylistCue('');
+    setIsSingleVideo(false);
+    setVideos([]);
+    selectedIdsRef.current = new Set();
+    setSelectedIds(new Set());
+    setActiveVideoId(null);
+    transcriptMapRef.current = {};
+    setTranscriptMap({});
+    setVideoErrors({});
+    setVideoCues({});
+    setIdeBundles([]);
+    setIdeSummariesInput('');
+    setIdeBlogInput('');
+    blogVideoIdsRef.current = [];
+    setBlogVideoIds([]);
+    notesRef.current = [];
+    stateBlogRef.current = '';
+    setState({
+      currentBlog: '',
+      researchNotes: [],
+      topicClusters: [],
+      changeLog: [],
+    });
+    setReaderMode('video');
+    setVideoSubTab('summary');
+    setProgress({ phase: '', current: 0, total: 0, status: '', activeVideoId: '' });
+    setErrorMsg(null);
+    setInfoMsg('Cleared current queue. Settings and personal study notes remain preserved.');
+    await clearWorkspaceSnapshot();
+  };
+
+  const handleLoadPlaylist = async (
+    e?: React.FormEvent,
+    overrideTarget?: { mode: 'playlist' | 'video'; id: string }
+  ) => {
     if (e) e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
 
-    const playlistId = extractPlaylistId(playlistUrl);
-    if (!playlistId) {
-      setErrorMsg('Please enter a valid YouTube Playlist URL (containing ?list=...) or Playlist ID.');
+    const parsedPlaylistId = extractPlaylistId(playlistUrl);
+    const parsedVideoId = extractVideoId(playlistUrl);
+
+    let loadMode: 'playlist' | 'video' | null = overrideTarget?.mode || null;
+    let targetId: string | null = overrideTarget?.id || null;
+
+    if (!loadMode || !targetId) {
+      if (parsedPlaylistId && (!/^RD[A-Za-z0-9_-]+$/.test(parsedPlaylistId) || !parsedVideoId)) {
+        loadMode = 'playlist';
+        targetId = parsedPlaylistId;
+      } else if (parsedVideoId) {
+        loadMode = 'video';
+        targetId = parsedVideoId;
+      } else if (parsedPlaylistId) {
+        loadMode = 'playlist';
+        targetId = parsedPlaylistId;
+      }
+    }
+
+    if (!loadMode || !targetId) {
+      setErrorMsg(
+        'Please enter a valid YouTube Playlist URL (?list=...), Single Video URL (watch?v=... / youtu.be/...), or ID.'
+      );
       return;
     }
 
     setIsLoadingPlaylist(true);
     try {
-      const resp = await fetch(`/api/playlist/${encodeURIComponent(playlistId)}`);
+      const endpoint =
+        loadMode === 'video'
+          ? `/api/video/${encodeURIComponent(targetId)}`
+          : `/api/playlist/${encodeURIComponent(targetId)}`;
+      const resp = await fetch(endpoint);
       const raw = await resp.text();
       let data: any = {};
       try {
         data = raw ? JSON.parse(raw) : {};
       } catch {
-        throw new Error(`Playlist request failed (${resp.status}): ${raw.slice(0, 120)}`);
+        throw new Error(`Request failed (${resp.status}): ${raw.slice(0, 120)}`);
       }
       if (!resp.ok) {
-        throw new Error(data.error || `Failed to load playlist (${resp.status})`);
+        throw new Error(data.error || `Failed to load (${resp.status})`);
       }
 
       const fetchedVideos: VideoMetadata[] = data.videos || [];
       if (fetchedVideos.length === 0) {
-        throw new Error('No accessible videos were found in this playlist.');
+        throw new Error(
+          loadMode === 'video'
+            ? 'Could not load metadata for this YouTube video.'
+            : 'No accessible videos were found in this playlist.'
+        );
       }
 
+      const singleFlag = loadMode === 'video' || Boolean(data.isSingleVideo);
+      const nextKey = `${loadMode}:${targetId}`;
       const srcLabel = data.source === 'youtube-data-api' ? 'YouTube Data API v3' : 'Web Extractor';
-      setPlaylistTitle(data.playlistTitle || 'YouTube Playlist');
+
+      stopPollingSynthJob();
+      activeBgRunIdRef.current = null;
+      setActiveBgRunId(null);
+
+      playlistKeyRef.current = nextKey;
+      setPlaylistKey(nextKey);
+      setIsSingleVideo(singleFlag);
+      setPlaylistTitle(data.playlistTitle || (singleFlag ? fetchedVideos[0].title : 'YouTube Playlist'));
       setPlaylistSource(data.source || '');
-      setPlaylistCue(`Loaded ${fetchedVideos.length} videos via ${srcLabel}`);
+      setPlaylistCue(
+        singleFlag
+          ? `Loaded 1 video via ${srcLabel}`
+          : `Loaded ${fetchedVideos.length} videos via ${srcLabel}`
+      );
       setVideos(fetchedVideos);
       const initialSel = new Set(fetchedVideos.map((v) => v.videoId));
       selectedIdsRef.current = initialSel;
       setSelectedIds(initialSel);
       setActiveVideoId(fetchedVideos[0].videoId);
+      transcriptMapRef.current = {};
       setTranscriptMap({});
       setVideoErrors({});
       setVideoCues({});
       setIdeBundles([]);
+      setIdeSummariesInput('');
+      setIdeBlogInput('');
+      blogVideoIdsRef.current = [];
       setBlogVideoIds([]);
+      notesRef.current = [];
+      stateBlogRef.current = '';
       setState({
         currentBlog: '',
         researchNotes: [],
@@ -571,7 +1067,7 @@ export default function App() {
       setVideoSubTab('summary');
       setMobilePane('sidebar');
     } catch (err: any) {
-      setErrorMsg(err?.message || 'Error fetching playlist details.');
+      setErrorMsg(err?.message || 'Error fetching YouTube details.');
     } finally {
       setIsLoadingPlaylist(false);
     }
@@ -670,90 +1166,14 @@ export default function App() {
     }
   };
 
-  const summarizeSingleVideoItem = async (
-    video: VideoMetadata,
-    signal?: AbortSignal
-  ): Promise<ResearchNote> => {
-    setVideoCues((prev) => ({ ...prev, [video.videoId]: 'Extracting transcript...' }));
-    const transcript = await fetchTranscriptForVideo(video, signal);
-
-    const enrichedVideo: VideoMetadata = {
-      ...video,
-      description: video.description || transcript.description,
-      chapters: video.chapters?.length ? video.chapters : transcript.chapters,
-      tags: video.tags?.length ? video.tags : transcript.tags,
-      duration: video.duration || transcript.duration,
-    };
-
-    const currentSettings = liveSettingsRef.current;
-    const videoCustomPrompt = videoCustomPromptsRef.current[video.videoId]?.trim() || undefined;
-    const generalPrompt = resolveGeneralVideoPrompt(currentSettings);
-
-    const transcriptCue = transcript.hasTranscript
-      ? `${transcript.wordCount}w via ${transcript.source}`
-      : 'metadata/video fallback';
-    setVideoCues((prev) => ({
-      ...prev,
-      [video.videoId]: `Summarizing with ${currentSettings.model}${videoCustomPrompt ? ' + custom prompt' : ''} (${transcriptCue})...`,
-    }));
-
-    const aiNote = await summarizeVideoViaServer({
-      video: enrichedVideo,
-      transcript,
-      provider: currentSettings.provider,
-      model: currentSettings.model,
-      detailLevel: currentSettings.detailLevel,
-      generalPrompt,
-      videoCustomPrompt,
-      runtimeConfig: runtimeConfigRef.current,
-      signal,
-    });
-
-    const modelLabel = aiNote.modelUsed || currentSettings.model;
-    const promptTag = videoCustomPrompt
-      ? ' • Custom Prompt'
-      : generalPrompt
-      ? ' • Custom General Prompt'
-      : '';
-    const activityCue = `Transcript: ${transcript.hasTranscript ? `${transcript.wordCount}w (${transcript.source})` : 'Metadata/Video'} • Summary: ${modelLabel}${promptTag}`;
-
-    const note: ResearchNote = {
-      videoId: video.videoId,
-      title: video.title,
-      channelTitle: video.channelTitle,
-      duration: enrichedVideo.duration,
-      summary: aiNote.summary,
-      mainTheme: aiNote.mainTheme,
-      keyClaims: aiNote.keyClaims || [],
-      keyTakeaways: aiNote.keyTakeaways || [],
-      topicsCovered: aiNote.topicsCovered || [],
-      contribution: aiNote.contribution || '',
-      subtitleSource: transcript.source,
-      subtitleLanguage: transcript.language,
-      isAutoGenerated: transcript.isAutoGenerated,
-      hasTranscript: transcript.hasTranscript,
-      wordCount: transcript.wordCount,
-      modelUsed: modelLabel,
-      activityCue,
-    };
-
-    setVideoCues((prev) => ({ ...prev, [video.videoId]: activityCue }));
-    setVideoErrors((prev) => {
-      const next = { ...prev };
-      delete next[video.videoId];
-      return next;
-    });
-
-    return note;
-  };
-
   const handleSummarizeOneVideo = async (video: VideoMetadata) => {
     if (isProcessing || singleVideoBusyId) return;
     setErrorMsg(null);
     setInfoMsg(null);
     setSingleVideoBusyId(video.videoId);
 
-    if (selectedProvider === 'ide-assistant') {
+    const cfg = liveSettingsRef.current;
+    if (cfg.provider === 'ide-assistant') {
       try {
         setPlaylistCue(`Extracting transcript for IDE Chat: ${video.title}`);
         const transcript = await fetchTranscriptForVideo(video);
@@ -776,29 +1196,55 @@ export default function App() {
     }
 
     try {
-      const note = await summarizeSingleVideoItem(video);
-      setState((prev) => {
-        const filtered = prev.researchNotes.filter((n) => n.videoId !== video.videoId);
-        return { ...prev, researchNotes: [...filtered, note] };
-      });
       setActiveVideoId(video.videoId);
       setReaderMode('video');
       setVideoSubTab('summary');
+      setIsProcessing(true);
+
+      // Exclude this video's previous note so Re-summarize runs fresh in background
+      const notesExceptThis = notesRef.current.filter((n) => n.videoId !== video.videoId);
+      const { jobId, job } = await startBackgroundSynthJob({
+        playlistKey: playlistKeyRef.current || `video:${video.videoId}`,
+        playlistTitle: playlistTitle || video.title,
+        videos: [video],
+        selectedVideoIds: [video.videoId],
+        provider: cfg.provider,
+        model: cfg.model,
+        detailLevel: cfg.detailLevel,
+        blogStrategy: cfg.blogStrategy,
+        generalPrompt: resolveGeneralVideoPrompt(cfg),
+        videoCustomPrompts: videoCustomPromptsRef.current,
+        compileMasterBlogAfter: false,
+        stayOnMasterBlog: false,
+        existingTranscripts: transcriptMapRef.current,
+        existingNotes: notesExceptThis,
+        runtimeConfig: runtimeConfigRef.current,
+      });
+
+      activeBgRunIdRef.current = jobId;
+      setActiveBgRunId(jobId);
+      applySynthJobSnapshot(job);
+      if (job.status === 'running') {
+        startPollingSynthJob(jobId);
+      }
     } catch (err: any) {
+      setIsProcessing(false);
+      setSingleVideoBusyId(null);
       const msg = err?.message || 'Failed to summarize video';
       setVideoErrors((prev) => ({ ...prev, [video.videoId]: msg }));
       setVideoCues((prev) => ({ ...prev, [video.videoId]: `Error: ${msg}` }));
       setErrorMsg(`Video "${video.title}" failed: ${msg}`);
-    } finally {
-      setSingleVideoBusyId(null);
     }
   };
 
-  const handleStopEngine = () => {
-    stopRequestedRef.current = true;
-    abortControllerRef.current?.abort();
+  const handleStopEngine = async () => {
+    stopPollingSynthJob();
+    const jobId = activeBgRunIdRef.current;
+    activeBgRunIdRef.current = null;
+    setActiveBgRunId(null);
     setIsProcessing(false);
     setIsCompilingBlog(false);
+    setSingleVideoBusyId(null);
     setPlaylistCue('Stopped by user — completed summaries preserved');
     setProgress((prev) => ({
       ...prev,
@@ -807,6 +1253,14 @@ export default function App() {
       activeVideoId: '',
     }));
     setInfoMsg('Engine stopped. All completed summaries remain ready to read.');
+    if (jobId) {
+      try {
+        const finalJob = await cancelBackgroundSynthJob(jobId);
+        applySynthJobSnapshot(finalJob);
+      } catch {
+        // Ignore cancel failures if already finished
+      }
+    }
   };
 
   const runSelectedPipeline = async (options: {
@@ -826,373 +1280,81 @@ export default function App() {
 
     const currentSelectedVideos = videos.filter((v) => selectedIdsRef.current.has(v.videoId));
     if (currentSelectedVideos.length === 0) {
-      setErrorMsg('Select at least one video from the playlist sidebar first.');
+      setErrorMsg('Select at least one video from the sidebar first.');
       return;
     }
 
-    let targetRetryIds: Set<string> | null = null;
+    let nextVideoErrors = { ...videoErrors };
     if (retryFailedOnly) {
       const failedSelected = currentSelectedVideos.filter((v) => videoErrors[v.videoId]);
       if (failedSelected.length === 0) {
         setErrorMsg('No failed videos in your current selection to retry.');
         return;
       }
-      targetRetryIds = new Set(failedSelected.map((v) => v.videoId));
-      setVideoErrors((prev) => {
-        const next = { ...prev };
-        for (const v of failedSelected) delete next[v.videoId];
-        return next;
-      });
+      for (const v of failedSelected) delete nextVideoErrors[v.videoId];
+      setVideoErrors(nextVideoErrors);
     }
 
-    stopRequestedRef.current = false;
-    abortControllerRef.current = new AbortController();
-    const signal = abortControllerRef.current.signal;
+    const activeCfg = liveSettingsRef.current;
 
-    // IDE Chat Assistant mode (Zero-Token Prompt Handoff)
-    if (liveSettingsRef.current.provider === 'ide-assistant') {
-      setIsProcessing(true);
+    if (activeCfg.provider === 'ide-assistant') {
       setReaderMode('ide-workbench');
       setMobilePane('reader');
-      const extracted: ExtractedVideoBundle[] = [];
-      try {
-        for (let i = 0; i < currentSelectedVideos.length; i++) {
-          if (stopRequestedRef.current || signal.aborted) break;
-          const video = currentSelectedVideos[i];
-          setPlaylistCue(`Extracting transcripts (${i + 1}/${currentSelectedVideos.length}) for IDE Chat`);
-          setProgress({
-            phase: 'subtitles',
-            current: i + 1,
-            total: currentSelectedVideos.length,
-            status: `Extracting transcript: ${video.title}`,
-            activeVideoId: video.videoId,
-          });
-          setVideoCues((prev) => ({ ...prev, [video.videoId]: 'Extracting transcript for IDE...' }));
-          const transcript = await fetchTranscriptForVideo(video, signal);
-          setVideoCues((prev) => ({
-            ...prev,
-            [video.videoId]: transcript.hasTranscript
-              ? `Transcript ready (${transcript.wordCount}w via ${transcript.source})`
-              : 'Metadata ready (no spoken transcript)',
-          }));
-          extracted.push({
-            video: {
-              ...video,
-              description: video.description || transcript.description,
-              chapters: video.chapters?.length ? video.chapters : transcript.chapters,
-              tags: video.tags?.length ? video.tags : transcript.tags,
-              duration: video.duration || transcript.duration,
-            },
-            transcript,
-          });
-        }
-        setIdeBundles(extracted);
-        if (!stopRequestedRef.current) {
-          setPlaylistCue(`Extracted ${extracted.length} video(s) for IDE Chat Assistant`);
-          setProgress({
-            phase: 'done',
-            current: extracted.length,
-            total: currentSelectedVideos.length,
-            status: 'Ready for IDE AI Assistant',
-            activeVideoId: '',
-          });
-          setInfoMsg(
-            `Extracted transcripts & metadata for ${extracted.length} video(s). Download Prompt 1 (.txt) to attach in AI Studio, Codex, or Antigravity.`
-          );
-        }
-      } catch (err: any) {
-        if (err?.name !== 'AbortError') {
-          setErrorMsg(err?.message || 'Failed while extracting subtitles.');
-        }
-      } finally {
-        setIsProcessing(false);
-      }
-      return;
-    }
-
-    // Standard Server-Side AI Synthesis
-    setIsProcessing(true);
-    if (stayOnMasterBlog) {
+    } else if (stayOnMasterBlog) {
       setReaderMode('master-blog');
     } else if (readerMode === 'ide-workbench') {
       setReaderMode('video');
       setVideoSubTab('summary');
     }
 
-    let workingNotes: ResearchNote[] = [...notesRef.current];
-    const attemptedSummaryIds = new Set<string>();
-    const attemptedBlogIds = new Set<string>();
-    let processedCount = 0;
-
-    // For cumulative per-video Master Blog rewriting:
-    // If existing blog contains ONLY videos still present in current selection (superset addition) & not force-rebuilding, keep & extend it!
-    const canReuseExistingBlog =
-      !forceRebuildBlog &&
-      Boolean(stateBlogRef.current.trim()) &&
-      blogVideoIdsRef.current.length > 0 &&
-      blogVideoIdsRef.current.every((id) => selectedIdsRef.current.has(id));
-
-    let workingBlog = canReuseExistingBlog ? stateBlogRef.current : '';
-    let workingBlogIds: string[] = canReuseExistingBlog ? [...blogVideoIdsRef.current] : [];
-
-    if (compileMasterBlogAfter && !canReuseExistingBlog && liveSettingsRef.current.blogStrategy === 'cumulative-per-video') {
+    if (
+      activeCfg.provider !== 'ide-assistant' &&
+      compileMasterBlogAfter &&
+      forceRebuildBlog
+    ) {
       blogVideoIdsRef.current = [];
       setBlogVideoIds([]);
       stateBlogRef.current = '';
       setState((prev) => ({ ...prev, currentBlog: '' }));
     }
 
+    setIsProcessing(true);
     try {
-      while (!stopRequestedRef.current && !signal.aborted) {
-        const activeCfg = liveSettingsRef.current;
-        const useCumulativePerVideo =
-          compileMasterBlogAfter && activeCfg.blogStrategy === 'cumulative-per-video';
+      const { jobId, job } = await startBackgroundSynthJob({
+        playlistKey: playlistKeyRef.current || playlistTitle || 'active-session',
+        playlistTitle: playlistTitle || currentSelectedVideos[0]?.title || 'YouTube Study Session',
+        videos,
+        selectedVideoIds: Array.from(selectedIdsRef.current),
+        provider: activeCfg.provider,
+        model: activeCfg.model,
+        detailLevel: activeCfg.detailLevel,
+        blogStrategy: activeCfg.blogStrategy,
+        generalPrompt: resolveGeneralVideoPrompt(activeCfg),
+        videoCustomPrompts: videoCustomPromptsRef.current,
+        masterBlogPrompt: resolveMasterBlogPrompt(activeCfg),
+        customBlogPrompt: customBlogPromptRef.current,
+        compileMasterBlogAfter,
+        stayOnMasterBlog,
+        retryFailedOnly,
+        forceRebuildBlog,
+        existingTranscripts: transcriptMapRef.current,
+        existingNotes: notesRef.current,
+        existingBlog: forceRebuildBlog ? '' : stateBlogRef.current,
+        existingBlogVideoIds: forceRebuildBlog ? [] : blogVideoIdsRef.current,
+        existingVideoErrors: nextVideoErrors,
+        runtimeConfig: runtimeConfigRef.current,
+      });
 
-        const liveSelected = videos.filter((v) => selectedIdsRef.current.has(v.videoId));
-
-        // Find next selected video that still needs summarization OR cumulative blog integration
-        const pendingQueue = liveSelected.filter((v) => {
-          const hasNote = workingNotes.some((n) => n.videoId === v.videoId);
-          const needsSummary = targetRetryIds
-            ? targetRetryIds.has(v.videoId) && !attemptedSummaryIds.has(v.videoId)
-            : !hasNote && !attemptedSummaryIds.has(v.videoId);
-          const needsCumulativeBlog =
-            useCumulativePerVideo && !workingBlogIds.includes(v.videoId) && !attemptedBlogIds.has(v.videoId);
-          return needsSummary || needsCumulativeBlog;
-        });
-
-        if (pendingQueue.length === 0) break;
-
-        const video = pendingQueue[0];
-        processedCount++;
-        const totalPlanned = processedCount + (pendingQueue.length - 1);
-
-        if (!stayOnMasterBlog) {
-          setActiveVideoId((prev) => prev || video.videoId);
-        }
-
-        let videoNote = workingNotes.find((n) => n.videoId === video.videoId) || null;
-        const needsSummary = targetRetryIds
-          ? targetRetryIds.has(video.videoId) && !attemptedSummaryIds.has(video.videoId)
-          : !videoNote && !attemptedSummaryIds.has(video.videoId);
-
-        if (needsSummary) {
-          attemptedSummaryIds.add(video.videoId);
-          setPlaylistCue(`Summarizing (${processedCount}/${totalPlanned}): ${video.title}`);
-          setProgress({
-            phase: 'summarizing',
-            current: processedCount,
-            total: totalPlanned,
-            status: `Transcript & summary (${processedCount}/${totalPlanned}): ${video.title}`,
-            activeVideoId: video.videoId,
-          });
-
-          try {
-            const note = await summarizeSingleVideoItem(video, signal);
-            if (stopRequestedRef.current || signal.aborted) break;
-            videoNote = note;
-            workingNotes = [...workingNotes.filter((n) => n.videoId !== video.videoId), note];
-            notesRef.current = workingNotes;
-            setState((prev) => ({
-              ...prev,
-              researchNotes: workingNotes,
-            }));
-          } catch (videoErr: any) {
-            if (videoErr?.name === 'AbortError' || stopRequestedRef.current) break;
-            const msg = videoErr?.message || 'Summarization failed';
-            setVideoErrors((prev) => ({ ...prev, [video.videoId]: msg }));
-            setVideoCues((prev) => ({ ...prev, [video.videoId]: `Error: ${msg}` }));
-            setErrorMsg(`Video "${video.title}" failed: ${msg}`);
-            attemptedBlogIds.add(video.videoId);
-
-            if (
-              msg.includes('API_KEY_INVALID') ||
-              msg.includes('API key not valid') ||
-              msg.includes('GEMINI_API_KEY is not configured')
-            ) {
-              break;
-            }
-            continue;
-          }
-        }
-
-        // Cumulative Per-Video Master Blog Integration (rearranges & rewrites cumulatively as each video passes)
-        if (
-          useCumulativePerVideo &&
-          videoNote &&
-          !workingBlogIds.includes(video.videoId) &&
-          !stopRequestedRef.current &&
-          !signal.aborted
-        ) {
-          attemptedBlogIds.add(video.videoId);
-          setIsCompilingBlog(true);
-          const nextBlogIndex = workingBlogIds.length + 1;
-          setPlaylistCue(
-            `Cumulatively rewriting Master Blog (${nextBlogIndex}/${liveSelected.length}): ${video.title}`
-          );
-          setProgress({
-            phase: 'compiling-blog',
-            current: nextBlogIndex,
-            total: liveSelected.length,
-            status: `Cumulative Blog rewrite (${nextBlogIndex}/${liveSelected.length}): merging & rearranging "${video.title}"...`,
-            activeVideoId: video.videoId,
-          });
-
-          try {
-            // Ensure transcript context is available for fine-grained details if cached or fetchable
-            let tPayload = transcriptMapRef.current[video.videoId];
-            if (!tPayload) {
-              try {
-                tPayload = await fetchTranscriptForVideo(video, signal);
-              } catch {
-                // Non-fatal: summary already holds detailed coverage
-              }
-            }
-            const rawTranscript =
-              tPayload?.formattedWithTimestamps || tPayload?.text || '';
-
-            const currentNotesForBlog = liveSelected
-              .map((sv) => workingNotes.find((n) => n.videoId === sv.videoId))
-              .filter((n): n is ResearchNote => Boolean(n));
-
-            const blogRes = await compileMasterBlogViaServer({
-              playlistTitle,
-              summaries: currentNotesForBlog,
-              provider: activeCfg.provider,
-              model: activeCfg.model,
-              masterBlogPrompt: resolveMasterBlogPrompt(activeCfg),
-              customBlogPrompt: customBlogPromptRef.current,
-              existingMasterBlog: workingBlog,
-              incrementalVideo: {
-                video,
-                summary: videoNote,
-                transcript: rawTranscript,
-                videoIndex: nextBlogIndex,
-                totalVideos: liveSelected.length,
-              },
-              runtimeConfig: runtimeConfigRef.current,
-              signal,
-            });
-
-            if (stopRequestedRef.current || signal.aborted) break;
-
-            workingBlog = blogRes.masterBlog;
-            workingBlogIds = [...workingBlogIds, video.videoId];
-            blogVideoIdsRef.current = workingBlogIds;
-            stateBlogRef.current = workingBlog;
-
-            setBlogVideoIds(workingBlogIds);
-            setState((prev) => ({
-              ...prev,
-              currentBlog: workingBlog,
-              topicClusters: blogRes.topicClusters || prev.topicClusters,
-            }));
-            setVideoCues((prev) => ({
-              ...prev,
-              [video.videoId]: `${prev[video.videoId] || videoNote.activityCue || 'Summarized'} • Merged into Master Blog`,
-            }));
-          } catch (blogErr: any) {
-            if (blogErr?.name === 'AbortError' || stopRequestedRef.current) break;
-            const msg = blogErr?.message || 'Cumulative Master Blog merge failed';
-            setErrorMsg(`Master Blog cumulative merge failed on "${video.title}": ${msg}`);
-          } finally {
-            setIsCompilingBlog(false);
-          }
-        }
-
-        await new Promise((r) => setTimeout(r, 200));
-      }
-
-      // Final Single-Pass fallback / completion check
-      const finalCfg = liveSettingsRef.current;
-      const finalSelectedVideos = videos.filter((v) => selectedIdsRef.current.has(v.videoId));
-      const finalSelectedNotes = finalSelectedVideos
-        .map((v) => workingNotes.find((n) => n.videoId === v.videoId))
-        .filter((n): n is ResearchNote => Boolean(n));
-
-      if (!stopRequestedRef.current && !signal.aborted && compileMasterBlogAfter) {
-        if (finalSelectedNotes.length === 0) {
-          setErrorMsg('No summarized videos are available in your current selection to compile a Master Blog.');
-        } else if (finalCfg.blogStrategy === 'single-pass') {
-          setIsCompilingBlog(true);
-          setPlaylistCue(
-            `Compiling Master Blog from ${finalSelectedNotes.length} selected video summaries...`
-          );
-          setProgress({
-            phase: 'compiling-blog',
-            current: finalSelectedNotes.length,
-            total: finalSelectedNotes.length,
-            status: `Compiling & rearranging Master Blog from ${finalSelectedNotes.length} summaries (1 pass)...`,
-            activeVideoId: '',
-          });
-
-          const newOnlyNotes = canReuseExistingBlog
-            ? finalSelectedNotes.filter((n) => !workingBlogIds.includes(n.videoId))
-            : finalSelectedNotes;
-
-          const notesToSend = newOnlyNotes.length > 0 ? newOnlyNotes : finalSelectedNotes;
-          const blogRes = await compileMasterBlogViaServer({
-            playlistTitle,
-            summaries: notesToSend,
-            provider: finalCfg.provider,
-            model: finalCfg.model,
-            masterBlogPrompt: resolveMasterBlogPrompt(finalCfg),
-            customBlogPrompt: customBlogPromptRef.current,
-            existingMasterBlog: canReuseExistingBlog && newOnlyNotes.length > 0 ? workingBlog : undefined,
-            runtimeConfig: runtimeConfigRef.current,
-            signal,
-          });
-
-          const usedIds = finalSelectedNotes.map((n) => n.videoId);
-          blogVideoIdsRef.current = usedIds;
-          stateBlogRef.current = blogRes.masterBlog;
-          setBlogVideoIds(usedIds);
-          setState((prev) => ({
-            ...prev,
-            currentBlog: blogRes.masterBlog,
-            topicClusters: blogRes.topicClusters || [],
-          }));
-          setPlaylistCue(
-            `Master Blog ready (${finalSelectedNotes.length} selected videos • ${blogRes.modelUsed || finalCfg.model})`
-          );
-          setReaderMode('master-blog');
-          setMobilePane('reader');
-        } else {
-          // Ensure blogVideoIds order matches finalSelectedNotes if all selected videos were folded
-          setPlaylistCue(
-            `Cumulative Master Blog complete (${workingBlogIds.length} videos • ${finalCfg.model})`
-          );
-          setReaderMode('master-blog');
-          setMobilePane('reader');
-        }
-      } else if (!stopRequestedRef.current && !signal.aborted) {
-        if (processedCount === 0 && finalSelectedNotes.length > 0) {
-          setInfoMsg(
-            `All ${finalSelectedNotes.length} selected video(s) already have summaries. Click Master Blog to review & compile, or Re-summarize on any video.`
-          );
-        } else {
-          setPlaylistCue(
-            `Completed ${finalSelectedNotes.length}/${finalSelectedVideos.length} selected summaries • Click Master Blog to synthesize`
-          );
-        }
-      }
-
-      if (!stopRequestedRef.current && !signal.aborted) {
-        setProgress({
-          phase: 'done',
-          current: finalSelectedNotes.length,
-          total: finalSelectedVideos.length,
-          status: `Ready (${finalSelectedNotes.length}/${finalSelectedVideos.length} selected)`,
-          activeVideoId: '',
-        });
+      activeBgRunIdRef.current = jobId;
+      setActiveBgRunId(jobId);
+      applySynthJobSnapshot(job);
+      if (job.status === 'running') {
+        startPollingSynthJob(jobId);
       }
     } catch (err: any) {
-      if (err?.name !== 'AbortError' && !stopRequestedRef.current) {
-        setErrorMsg(err?.message || 'Error during synthesis pipeline.');
-      }
-    } finally {
       setIsCompilingBlog(false);
       setIsProcessing(false);
+      setErrorMsg(err?.message || 'Error starting synthesis pipeline.');
     }
   };
 
@@ -1431,11 +1593,26 @@ export default function App() {
     [selectedVideos, notesByVideoId]
   );
 
+  const blogIdSet = useMemo(() => new Set(blogVideoIds), [blogVideoIds]);
+
+  const unmergedSelectedNotes = useMemo(
+    () => selectedNotes.filter((n) => !blogIdSet.has(n.videoId)),
+    [selectedNotes, blogIdSet]
+  );
+
+  const removedFromSelectionCount = useMemo(() => {
+    const selSet = new Set(selectedVideos.map((v) => v.videoId));
+    return blogVideoIds.filter((id) => !selSet.has(id)).length;
+  }, [selectedVideos, blogVideoIds]);
+
   const isBlogOutOfSync = useMemo(() => {
     if (!state.currentBlog) return false;
-    if (selectedVideos.length !== blogVideoIds.length) return true;
-    return selectedVideos.some((v, idx) => blogVideoIds[idx] !== v.videoId);
-  }, [state.currentBlog, selectedVideos, blogVideoIds]);
+    return (
+      removedFromSelectionCount > 0 ||
+      unmergedSelectedNotes.length > 0 ||
+      missingSelectedVideos.length > 0
+    );
+  }, [state.currentBlog, removedFromSelectionCount, unmergedSelectedNotes.length, missingSelectedVideos.length]);
 
   const ideSummariesPrompt = useMemo(
     () =>
@@ -1495,8 +1672,8 @@ export default function App() {
               }`}
             >
               <Youtube size={12} />
-              <span className="hidden md:inline">Playlist & Blog</span>
-              <span className="md:hidden">Playlist</span>
+              <span className="hidden md:inline">Playlist / Video & Blog</span>
+              <span className="md:hidden">Videos</span>
             </button>
             <button
               type="button"
@@ -1530,7 +1707,7 @@ export default function App() {
               <Search size={14} className="text-text-dim shrink-0" />
               <input
                 type="text"
-                placeholder="Paste YouTube Playlist URL or ID..."
+                placeholder="Paste YouTube Playlist or Single Video URL / ID..."
                 value={playlistUrl}
                 onChange={(e) => setPlaylistUrl(e.target.value)}
                 className="flex-1 bg-transparent text-xs outline-none text-white placeholder:text-text-dim"
@@ -1751,18 +1928,55 @@ export default function App() {
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h2 className="text-xs font-bold uppercase tracking-widest text-white">
-                  Playlist Queue
+                  {isSingleVideo ? 'Video Queue (Single)' : 'Playlist Queue'}
                 </h2>
                 <p className="text-[10px] font-mono text-text-dim mt-0.5">
                   {selectedIds.size}/{videos.length} selected • {state.researchNotes.length} summarized
                 </p>
               </div>
-              {playlistSource && (
-                <span className="text-[9px] font-mono uppercase px-2 py-0.5 rounded bg-accent/10 border border-accent/25 text-accent">
-                  {playlistSource === 'youtube-data-api' ? 'YT API v3' : 'Web Fallback'}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                {playlistSource && (
+                  <span className="text-[9px] font-mono uppercase px-2 py-0.5 rounded bg-accent/10 border border-accent/25 text-accent">
+                    {playlistSource === 'youtube-data-api'
+                      ? 'YT API v3'
+                      : isSingleVideo
+                      ? 'Single Video'
+                      : 'Web Fallback'}
+                  </span>
+                )}
+                {videos.length > 0 && !isProcessing && !isCompilingBlog && (
+                  <button
+                    type="button"
+                    onClick={handleClearWorkspace}
+                    className="text-[9px] font-mono uppercase px-2 py-0.5 rounded bg-white/5 border border-border text-text-dim hover:text-white hover:border-red-400/50 cursor-pointer"
+                    title="Clear current loaded video/playlist (settings and saved personal notes stay safe)"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
             </div>
+
+            {/* One-click switch when pasted URL has both v= and list= */}
+            {detectedUrlPlaylistId && detectedUrlVideoId && !isProcessing && !isLoadingPlaylist && (
+              <div className="flex items-center justify-between gap-2 bg-accent/10 border border-accent/25 rounded-lg px-2.5 py-1.5 text-[10px] font-mono">
+                <span className="text-text-main truncate">
+                  {isSingleVideo ? 'Loaded single video only.' : 'URL contains a specific video too.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleLoadPlaylist(undefined, {
+                      mode: isSingleVideo ? 'playlist' : 'video',
+                      id: isSingleVideo ? detectedUrlPlaylistId : detectedUrlVideoId,
+                    })
+                  }
+                  className="text-accent hover:underline shrink-0 font-bold cursor-pointer"
+                >
+                  {isSingleVideo ? 'Load full playlist' : 'Just this video'}
+                </button>
+              </div>
+            )}
 
             {/* Integrated Playlist Activity Cue */}
             <div className="bg-bg/70 border border-border rounded-lg px-2.5 py-1.5 text-[10px] font-mono text-text-dim flex items-center justify-between gap-2">
@@ -1845,11 +2059,13 @@ export default function App() {
                   </div>
                   <p className="text-[10px] font-mono text-text-dim truncate mt-0.5">
                     {isCompilingBlog
-                      ? `Synthesizing ${selectedNotes.length} summaries in 1 pass...`
+                      ? settings.blogStrategy === 'cumulative-per-video'
+                        ? `Merging blog (${progress.current || blogVideoIds.length}/${progress.total || selectedVideos.length})...`
+                        : `Synthesizing ${selectedNotes.length} summaries in 1 pass...`
                       : isProcessing
                       ? `Summarizing ${progress.current}/${progress.total}...`
                       : state.currentBlog && isBlogOutOfSync
-                      ? `Selection changed (${selectedVideos.length} sel) • Review & confirm`
+                      ? `${blogVideoIds.length}/${selectedVideos.length} merged • Click to update`
                       : state.currentBlog
                       ? `${state.currentBlog.split(/\s+/).length} words • ${blogVideoIds.length || selectedNotes.length} videos`
                       : selectedVideos.length > 0
@@ -1868,7 +2084,7 @@ export default function App() {
               <div className="h-full flex flex-col items-center justify-center opacity-35 p-8 text-center">
                 <Youtube size={40} className="mb-3" />
                 <p className="text-xs font-mono leading-relaxed">
-                  Load a YouTube playlist URL above to view videos, select items, and read summaries.
+                  Load a YouTube playlist or single video URL above to extract transcripts, summarize, take notes, and extract slides.
                 </p>
                 {!hasYouTubeApiKey && (
                   <p className="text-[10px] text-text-dim mt-2">
@@ -2304,12 +2520,14 @@ export default function App() {
                             {selectedVideos.length === 0
                               ? 'Use the checkboxes or Select All in the left sidebar to choose which videos belong in your Master Blog.'
                               : missingSelectedVideos.length > 0
-                              ? `Confirm below to extract transcripts & summarize ${missingSelectedVideos.length} pending video(s) (live in the sidebar) and compile your Master Blog across all ${selectedVideos.length} selected videos.`
+                              ? `Confirm below to extract transcripts & summarize ${missingSelectedVideos.length} pending video(s) and merge into your Master Blog across all ${selectedVideos.length} selected videos.`
+                              : isBlogOutOfSync && removedFromSelectionCount === 0
+                              ? `${blogVideoIds.length}/${selectedVideos.length} videos are already in your Master Blog. Confirm below to resume and merge the ${unmergedSelectedNotes.length} remaining summarized video(s).`
                               : isBlogOutOfSync
-                              ? `Your selection changed (${blogVideoIds.length} → ${selectedVideos.length} videos). Confirm below to regenerate the Master Blog for the current selection.`
+                              ? `Your selection removed ${removedFromSelectionCount} video(s) from the previous blog. Confirm below to rebuild for the current selection (${selectedVideos.length} videos).`
                               : state.currentBlog
                               ? `Showing the Master Blog generated from your ${selectedVideos.length} selected videos. You can toggle videos in the sidebar anytime to update it.`
-                              : `All ${selectedVideos.length} selected videos are summarized. Confirm below to compile the Master Blog in 1 pass.`}
+                              : `All ${selectedVideos.length} selected videos are summarized. Confirm below to compile the Master Blog.`}
                           </p>
                         </div>
                       </div>
@@ -2491,7 +2709,7 @@ export default function App() {
                             onClick={() =>
                               handleConfirmMasterBlog(
                                 true,
-                                Boolean(state.currentBlog && !isBlogOutOfSync)
+                                Boolean(state.currentBlog && (!isBlogOutOfSync || removedFromSelectionCount > 0))
                               )
                             }
                             disabled={selectedVideos.length === 0 || isProcessing || isCompilingBlog}
@@ -2506,14 +2724,34 @@ export default function App() {
                               ? 'Rewriting Cumulative Blog...'
                               : isProcessing
                               ? 'Summarizing Selected...'
+                              : missingSelectedVideos.length > 0 && state.currentBlog && removedFromSelectionCount === 0
+                              ? `Summarize ${missingSelectedVideos.length} & Merge into Blog`
                               : missingSelectedVideos.length > 0
                               ? `Confirm: Summarize ${missingSelectedVideos.length} & Generate Master Blog`
+                              : isBlogOutOfSync && removedFromSelectionCount === 0
+                              ? `Resume & Merge Remaining (${unmergedSelectedNotes.length})`
                               : isBlogOutOfSync
-                              ? `Confirm & Update Master Blog (${selectedNotes.length})`
+                              ? `Rebuild Master Blog (${selectedNotes.length})`
                               : state.currentBlog
-                              ? `Regenerate Master Blog (${selectedNotes.length})`
+                              ? `Rebuild Master Blog from Scratch (${selectedNotes.length})`
                               : `Confirm & Generate Master Blog (${selectedNotes.length})`}
                           </button>
+
+                          {state.currentBlog &&
+                            isBlogOutOfSync &&
+                            removedFromSelectionCount === 0 &&
+                            !isProcessing &&
+                            !isCompilingBlog && (
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmMasterBlog(true, true)}
+                                disabled={selectedVideos.length === 0}
+                                className="bg-bg border border-border hover:border-red-400/50 text-text-dim hover:text-white px-3 py-2 rounded-lg text-xs font-mono cursor-pointer transition-colors"
+                                title="Discard current blog progress and rebuild from video 1"
+                              >
+                                Rebuild from Scratch
+                              </button>
+                            )}
                         </div>
                       </div>
                     </div>
@@ -2526,17 +2764,29 @@ export default function App() {
                           Compiling Master Blog...
                         </p>
                         <p className="text-xs font-mono text-text-dim mt-2">
-                          Synthesizing {selectedNotes.length} selected video summaries in one pass
+                          Synthesizing {selectedNotes.length} selected video summaries
                         </p>
                       </div>
                     ) : state.currentBlog ? (
                       <div className="space-y-4">
                         {isBlogOutOfSync && (
-                          <div className="bg-amber-500/10 border border-amber-500/35 text-amber-200 px-4 py-2.5 rounded-lg text-xs flex items-center justify-between gap-3">
+                          <div
+                            className={`px-4 py-2.5 rounded-lg text-xs flex items-center justify-between gap-3 border ${
+                              isCompilingBlog || isProcessing
+                                ? 'bg-accent/10 border-accent/40 text-accent'
+                                : 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                            }`}
+                          >
                             <span>
-                              Showing previously generated Master Blog ({blogVideoIds.length} video
-                              {blogVideoIds.length === 1 ? '' : 's'}). Your current selection has{' '}
-                              {selectedVideos.length} video{selectedVideos.length === 1 ? '' : 's'}.
+                              {isCompilingBlog || isProcessing
+                                ? `Live Update in Progress: Master Blog currently covers ${blogVideoIds.length}/${selectedVideos.length} selected videos (${state.currentBlog.split(/\s+/).length} words) and updates as each step finishes.`
+                                : `Showing Master Blog covering ${blogVideoIds.length}/${selectedVideos.length} video${
+                                    blogVideoIds.length === 1 ? '' : 's'
+                                  }. ${
+                                    unmergedSelectedNotes.length + missingSelectedVideos.length > 0
+                                      ? `${unmergedSelectedNotes.length + missingSelectedVideos.length} selected video(s) still pending merge.`
+                                      : ''
+                                  }`}
                             </span>
                           </div>
                         )}

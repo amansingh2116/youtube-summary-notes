@@ -3,6 +3,7 @@ import {
   AIProviderOption,
   ResearchNote,
   RuntimeAIConfig,
+  SynthJobState,
   TopicCluster,
   TranscriptPayload,
   VideoMetadata,
@@ -144,6 +145,76 @@ export async function compileMasterBlogViaServer(params: {
     throw new Error(data.error || `Server error (${resp.status})`);
   }
   return data;
+}
+
+// --- Background Synthesis Jobs (survive browser tab reload / discarding) ---
+
+export async function startBackgroundSynthJob(params: {
+  playlistKey: string;
+  playlistTitle: string;
+  videos: VideoMetadata[];
+  selectedVideoIds: string[];
+  provider: AIEngineMode;
+  model: string;
+  detailLevel: 'concise' | 'exhaustive';
+  blogStrategy: 'cumulative-per-video' | 'single-pass';
+  generalPrompt?: string;
+  videoCustomPrompts?: Record<string, string>;
+  masterBlogPrompt?: string;
+  customBlogPrompt?: string;
+  compileMasterBlogAfter: boolean;
+  stayOnMasterBlog: boolean;
+  retryFailedOnly?: boolean;
+  forceRebuildBlog?: boolean;
+  existingTranscripts?: Record<string, TranscriptPayload>;
+  existingNotes?: ResearchNote[];
+  existingBlog?: string;
+  existingBlogVideoIds?: string[];
+  existingVideoErrors?: Record<string, string>;
+  runtimeConfig?: RuntimeAIConfig;
+}): Promise<{ jobId: string; job: SynthJobState }> {
+  const resp = await fetch('/api/jobs/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await safeFetchJson(resp);
+  if (!resp.ok) {
+    throw new Error(data.error || `Failed to start synthesis job (${resp.status})`);
+  }
+  return data;
+}
+
+export async function fetchBackgroundSynthJob(jobId: string): Promise<SynthJobState> {
+  const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+  const data = await safeFetchJson(resp);
+  if (!resp.ok) {
+    throw new Error(data.error || `Failed to fetch job status (${resp.status})`);
+  }
+  return data.job;
+}
+
+export async function fetchLatestBackgroundSynthJob(
+  playlistKey?: string
+): Promise<SynthJobState | null> {
+  const q = playlistKey ? `?playlistKey=${encodeURIComponent(playlistKey)}` : '';
+  const resp = await fetch(`/api/jobs/latest${q}`);
+  const data = await safeFetchJson(resp);
+  if (!resp.ok) {
+    return null;
+  }
+  return data.job || null;
+}
+
+export async function cancelBackgroundSynthJob(jobId: string): Promise<SynthJobState> {
+  const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+  const data = await safeFetchJson(resp);
+  if (!resp.ok) {
+    throw new Error(data.error || `Failed to stop synthesis job (${resp.status})`);
+  }
+  return data.job;
 }
 
 // --- IDE Chat Assistant Prompt Generators & Parsers (Zero-Token / Codex / Antigravity / AI Studio Chat) ---
